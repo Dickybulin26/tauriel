@@ -2,6 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <string>
+#include <system_error>
+
 #include "test_helpers.hpp"
 
 namespace {
@@ -9,6 +13,57 @@ namespace {
 using tauriel::NetworkMonitor;
 using tauriel_test::MakeTempRoot;
 using tauriel_test::WriteTextFile;
+
+int g_iw_probe_calls = 0;
+
+std::string FakeIwConnected(const std::string&) {
+  ++g_iw_probe_calls;
+  return "Connected to 0a:85:6c:3a:6f:6b (on wlan0)\n"
+         "\tSSID: Test Network\n"
+         "\trx bitrate: 117.0 MBit/s VHT-MCS 6 VHT-NSS 2\n"
+         "\ttx bitrate: 26.0 MBit/s VHT-MCS 1 VHT-NSS 2\n";
+}
+
+std::string FakeIwDisconnected(const std::string&) {
+  ++g_iw_probe_calls;
+  return "Not connected.\n";
+}
+
+std::string FakeIwMalformed(const std::string&) {
+  ++g_iw_probe_calls;
+  return "garbage\n\trx bitrate: nope MBit/s\n";
+}
+
+struct NetSysfsFixture {
+  std::string root = MakeTempRoot();
+
+  NetSysfsFixture() {
+    if (!root.empty()) {
+      std::filesystem::create_directories(root);
+    }
+  }
+
+  ~NetSysfsFixture() {
+    if (!root.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(root, ec);
+    }
+  }
+
+  NetSysfsFixture(const NetSysfsFixture&) = delete;
+  NetSysfsFixture& operator=(const NetSysfsFixture&) = delete;
+
+  [[nodiscard]] std::string Path(const std::string& relative) const {
+    return root + "/" + relative;
+  }
+
+  void AddInterface(const std::string& iface, bool wireless = false) const {
+    std::filesystem::create_directories(Path(iface));
+    if (wireless) {
+      std::filesystem::create_directories(Path(iface + "/wireless"));
+    }
+  }
+};
 
 TEST(ParseNetTypeLabel, Mapping) {
   EXPECT_EQ(NetworkMonitor::ParseNetTypeLabel("1", false), "Ethernet");
@@ -187,6 +242,8 @@ TEST(GetNetStaticInfo, LoopbackHasNoDevice) {
   EXPECT_FALSE(kInfo.mac.empty());
   EXPECT_FALSE(kInfo.mtu.empty());
   EXPECT_FALSE(kInfo.operstate.empty());
+  EXPECT_TRUE(kInfo.speed.empty());
+  EXPECT_TRUE(kInfo.duplex.empty());
 }
 
 TEST(GetNetStaticInfo, MissingInterfaceYieldsEmpty) {
@@ -198,6 +255,168 @@ TEST(GetNetStaticInfo, MissingInterfaceYieldsEmpty) {
   EXPECT_TRUE(kInfo.bus.empty());
   EXPECT_TRUE(kInfo.mac.empty());
   EXPECT_TRUE(kInfo.speed.empty());
+}
+
+TEST(NormalizeLinkSpeed, AcceptsCanonicalPositiveDecimalsOnly) {
+  EXPECT_EQ(NetworkMonitor::NormalizeLinkSpeed("1000\n"), "1000");
+  EXPECT_EQ(NetworkMonitor::NormalizeLinkSpeed(" 2500 \n"), "2500");
+  EXPECT_EQ(NetworkMonitor::NormalizeLinkSpeed("117.0"), "117");
+  EXPECT_EQ(NetworkMonitor::NormalizeLinkSpeed("866.7"), "866.7");
+  EXPECT_EQ(NetworkMonitor::NormalizeLinkSpeed("000100"), "100");
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("-1\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("0\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("0.0\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("unknown\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("abc\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("1000x\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("+100").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("1e3").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("1.2.3").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("100.").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed(".5").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeLinkSpeed("9999999999").empty());
+}
+
+TEST(NormalizeDuplex, AcceptsFullAndHalfOnly) {
+  EXPECT_EQ(NetworkMonitor::NormalizeDuplex("full\n"), "full");
+  EXPECT_EQ(NetworkMonitor::NormalizeDuplex(" HALF \n"), "half");
+  EXPECT_TRUE(NetworkMonitor::NormalizeDuplex("").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeDuplex("\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeDuplex("unknown\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeDuplex("UNKNOWN\n").empty());
+  EXPECT_TRUE(NetworkMonitor::NormalizeDuplex("garbage\n").empty());
+}
+
+TEST(ParseIwLinkSpeed, ExtractsRxTxBitrates) {
+  const std::string kConnected =
+      "Connected to 0a:85:6c:3a:6f:6b (on wlan0)\n"
+      "\tSSID: Teman Kenangan\n"
+      "\trx bitrate: 117.0 MBit/s VHT-MCS 6 VHT-NSS 2\n"
+      "\ttx bitrate: 26.0 MBit/s VHT-MCS 1 VHT-NSS 2\n";
+  EXPECT_EQ(NetworkMonitor::ParseIwLinkSpeed(kConnected), "117/26");
+  EXPECT_EQ(NetworkMonitor::ParseIwLinkSpeed(
+                "\trx bitrate: 96.3 MBit/s VHT-MCS 9 short GI VHT-NSS 1\n"),
+            "96.3");
+  EXPECT_EQ(NetworkMonitor::ParseIwLinkSpeed(
+                "\trx bitrate: 866.7 MBit/s VHT-MCS 9\r\n"),
+            "866.7");
+  EXPECT_EQ(
+      NetworkMonitor::ParseIwLinkSpeed("\ttx bitrate: 39.0 MBit/s VHT-MCS 2\n"),
+      "39");
+  EXPECT_EQ(NetworkMonitor::ParseIwLinkSpeed("\tbitrate: 54.0 MBit/s\n"), "54");
+}
+
+TEST(ParseIwLinkSpeed, RejectsDisconnectedAndMalformedInput) {
+  EXPECT_TRUE(NetworkMonitor::ParseIwLinkSpeed("Not connected.\n").empty());
+  EXPECT_TRUE(NetworkMonitor::ParseIwLinkSpeed("").empty());
+  EXPECT_TRUE(NetworkMonitor::ParseIwLinkSpeed("garbage\n").empty());
+  EXPECT_TRUE(
+      NetworkMonitor::ParseIwLinkSpeed("\trx bitrate: nope MBit/s\n").empty());
+  EXPECT_TRUE(
+      NetworkMonitor::ParseIwLinkSpeed("\trx bitrate: 117.0 MBits\n").empty());
+  EXPECT_TRUE(
+      NetworkMonitor::ParseIwLinkSpeed("\trx bitrate: 117.0\n").empty());
+  EXPECT_TRUE(
+      NetworkMonitor::ParseIwLinkSpeed("\trx bitrate: -5.0 MBit/s\n").empty());
+  EXPECT_TRUE(
+      NetworkMonitor::ParseIwLinkSpeed("\trx bitrate: 0.0 MBit/s\n").empty());
+  EXPECT_TRUE(
+      NetworkMonitor::ParseIwLinkSpeed("\trx bitrate: nan MBit/s\n").empty());
+  EXPECT_EQ(NetworkMonitor::ParseIwLinkSpeed(
+                "\trx bitrate: nope MBit/s\n\ttx bitrate: 26.0 MBit/s\n"),
+            "26");
+}
+
+TEST(GetNetStaticInfo, FixtureNormalizesWiredSentinelsAndKeepsValid) {
+  NetSysfsFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+  fx.AddInterface("eno1");
+  WriteTextFile(fx.Path("eno1/type"), "1\n");
+  WriteTextFile(fx.Path("eno1/operstate"), "down\n");
+  WriteTextFile(fx.Path("eno1/speed"), "-1\n");
+  WriteTextFile(fx.Path("eno1/duplex"), "unknown\n");
+  g_iw_probe_calls = 0;
+  tauriel::NetStaticInfo info =
+      NetworkMonitor::GetNetStaticInfoFrom(fx.root, "eno1", FakeIwConnected);
+  EXPECT_EQ(info.type, "Ethernet");
+  EXPECT_TRUE(info.speed.empty());
+  EXPECT_TRUE(info.duplex.empty());
+  EXPECT_EQ(g_iw_probe_calls, 0);
+
+  WriteTextFile(fx.Path("eno1/speed"), "1000\n");
+  WriteTextFile(fx.Path("eno1/duplex"), "full\n");
+  info = NetworkMonitor::GetNetStaticInfoFrom(fx.root, "eno1", FakeIwConnected);
+  EXPECT_EQ(info.speed, "1000");
+  EXPECT_EQ(info.duplex, "full");
+  EXPECT_EQ(g_iw_probe_calls, 0);
+}
+
+TEST(GetNetStaticInfo, FixtureWirelessUnreadableSysfsFallsBackToIw) {
+  NetSysfsFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+  fx.AddInterface("wlan0", true);
+  WriteTextFile(fx.Path("wlan0/type"), "1\n");
+  WriteTextFile(fx.Path("wlan0/operstate"), "up\n");
+  // A directory makes ReadSysfsLine fail like the kernel EINVAL on wireless
+  // speed/duplex attributes.
+  std::filesystem::create_directories(fx.Path("wlan0/speed"));
+  std::filesystem::create_directories(fx.Path("wlan0/duplex"));
+  g_iw_probe_calls = 0;
+  const tauriel::NetStaticInfo info =
+      NetworkMonitor::GetNetStaticInfoFrom(fx.root, "wlan0", FakeIwConnected);
+  EXPECT_EQ(info.type, "Wi-Fi");
+  EXPECT_EQ(info.operstate, "up");
+  EXPECT_EQ(info.speed, "117/26");
+  EXPECT_TRUE(info.duplex.empty());
+  EXPECT_EQ(g_iw_probe_calls, 1);
+}
+
+TEST(GetNetStaticInfo, FixtureWirelessDisconnectedOrMalformedYieldsEmpty) {
+  NetSysfsFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+  fx.AddInterface("wlan0", true);
+  WriteTextFile(fx.Path("wlan0/type"), "1\n");
+  g_iw_probe_calls = 0;
+  tauriel::NetStaticInfo info = NetworkMonitor::GetNetStaticInfoFrom(
+      fx.root, "wlan0", FakeIwDisconnected);
+  EXPECT_EQ(info.type, "Wi-Fi");
+  EXPECT_TRUE(info.speed.empty());
+  EXPECT_TRUE(info.duplex.empty());
+  info =
+      NetworkMonitor::GetNetStaticInfoFrom(fx.root, "wlan0", FakeIwMalformed);
+  EXPECT_EQ(info.type, "Wi-Fi");
+  EXPECT_TRUE(info.speed.empty());
+  EXPECT_TRUE(info.duplex.empty());
+  EXPECT_EQ(g_iw_probe_calls, 2);
+}
+
+TEST(GetNetStaticInfo, FixtureWirelessWithoutProbeYieldsEmpty) {
+  NetSysfsFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+  fx.AddInterface("wlan0", true);
+  WriteTextFile(fx.Path("wlan0/type"), "1\n");
+  const tauriel::NetStaticInfo info =
+      NetworkMonitor::GetNetStaticInfoFrom(fx.root, "wlan0");
+  EXPECT_EQ(info.type, "Wi-Fi");
+  EXPECT_TRUE(info.speed.empty());
+  EXPECT_TRUE(info.duplex.empty());
+}
+
+TEST(GetNetStaticInfo, FixtureWirelessValidSysfsSpeedSkipsProbe) {
+  NetSysfsFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+  fx.AddInterface("wlan0", true);
+  WriteTextFile(fx.Path("wlan0/type"), "1\n");
+  WriteTextFile(fx.Path("wlan0/speed"), "866\n");
+  WriteTextFile(fx.Path("wlan0/duplex"), "full\n");
+  g_iw_probe_calls = 0;
+  const tauriel::NetStaticInfo info =
+      NetworkMonitor::GetNetStaticInfoFrom(fx.root, "wlan0", FakeIwConnected);
+  EXPECT_EQ(info.speed, "866");
+  EXPECT_EQ(info.duplex, "full");
+  EXPECT_EQ(g_iw_probe_calls, 0);
 }
 
 }  // namespace

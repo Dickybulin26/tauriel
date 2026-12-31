@@ -463,6 +463,7 @@ QGridLayout* DashboardPage::BuildBottomRow() {
   add_net_meta(1, tr("OPERSTATE"), &net_state_);
   add_net_meta(2, tr("SPEED"), &net_speed_);
   add_net_meta(3, tr("CONNECTION"), &net_conn_);
+  net_speed_->setObjectName(QStringLiteral("netSpeed"));
   net_conn_->setObjectName(QStringLiteral("netConn"));
   network.body->addWidget(net_meta);
   auto* network_legend = new QHBoxLayout;
@@ -1066,7 +1067,8 @@ void DashboardPage::ShowNetDetail() {
   add_row(tr("MAC"), kNet.mac);
   add_row(tr("MTU"), kNet.mtu);
   add_row(tr("OPERSTATE"), kNet.operstate);
-  add_row(tr("SPEED"), kNet.speed);
+  add_row(tr("SPEED"),
+          kNet.speed.empty() ? kNet.speed : kNet.speed + " MBIT/S");
   add_row(tr("DUPLEX"), kNet.duplex);
   main_layout->addWidget(table, 1);
 
