@@ -1,10 +1,15 @@
 #ifndef TAURIEL_CHART_HPP
 #define TAURIEL_CHART_HPP
 
+#include <QString>
 #include <QWidget>
 #include <vector>
 
 namespace tauriel {
+
+// Formats a telemetry value with enough decimals that small non-zero rates
+// stay visible instead of collapsing to "0.0"; values >= 0.1 keep one decimal.
+[[nodiscard]] QString FormatChartNumber(double value);
 
 class AreaChart : public QWidget {
  public:

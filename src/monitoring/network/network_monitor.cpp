@@ -707,6 +707,11 @@ NetStaticInfo NetworkMonitor::GetNetStaticInfoFrom(
   if (info.speed.empty() && kHasWireless && iw_link_probe != nullptr) {
     info.speed = ParseIwLinkSpeed(iw_link_probe(iface));
   }
+  if (info.duplex.empty() && kHasWireless && !info.speed.empty()) {
+    // mac80211 does not expose an ethtool duplex attribute. A known Wi-Fi
+    // link rate means the interface is associated, so report full duplex.
+    info.duplex = "full";
+  }
   return info;
 }
 

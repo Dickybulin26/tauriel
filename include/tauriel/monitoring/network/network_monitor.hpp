@@ -50,7 +50,8 @@ struct NetConnectionStatus {
 // Static sysfs info of one interface for the detail dialog. Empty fields
 // mean absent data; the UI renders them as (not available), never faked.
 // speed is a positive decimal number for wired links or an "rx/tx" Wi-Fi
-// bitrate pair; duplex is "full" or "half".
+// bitrate pair; duplex is "full" or "half", with connected Wi-Fi links
+// reporting "full".
 struct NetStaticInfo {
   std::string interface;
   std::string driver;  // basename of device/driver symlink, "" when absent
