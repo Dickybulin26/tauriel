@@ -1,14 +1,21 @@
 #include "tauriel/monitoring/network/network_monitor.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -27,6 +34,244 @@ namespace tauriel {
 namespace {
 
 constexpr double kBytesPerMb = 1024.0 * 1024.0;
+constexpr std::size_t kIwMaxOutputBytes = std::size_t{16} * 1024U;
+constexpr int kIwTimeoutMs = 300;
+
+bool IsAsciiSpace(char ch) {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' ||
+         ch == '\v';
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view text) {
+  while (!text.empty() && IsAsciiSpace(text.front())) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && IsAsciiSpace(text.back())) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+bool SafeSysfsInterfaceName(const std::string& iface) {
+  if (iface.empty() || iface == "." || iface == "..") {
+    return false;
+  }
+  return iface.find('/') == std::string::npos &&
+         iface.find('\0') == std::string::npos;
+}
+
+bool ValidIwInterfaceName(const std::string& iface) {
+  if (iface.empty() || iface.size() > 15U || iface.front() == '-' ||
+      iface == "." || iface == "..") {
+    return false;
+  }
+  return !std::ranges::any_of(iface, [](char ch) {
+    return ch == '/' || ch == ':' || ch == '\0' || IsAsciiSpace(ch);
+  });
+}
+
+const char* FindIwExecutable() {
+  static constexpr std::array<const char*, 4> kCandidates = {
+      "/usr/bin/iw",
+      "/usr/sbin/iw",
+      "/bin/iw",
+      "/sbin/iw",
+  };
+  for (const char* path : kCandidates) {
+    struct stat info{};
+    if (::stat(path, &info) == 0 && S_ISREG(info.st_mode) &&
+        ::access(path, X_OK) == 0) {
+      return path;
+    }
+  }
+  return nullptr;
+}
+
+class ScopedFd {
+ public:
+  explicit ScopedFd(int fd) : fd_(fd) {}
+
+  ~ScopedFd() noexcept { Close(); }
+
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ScopedFd(ScopedFd&&) = delete;
+  ScopedFd& operator=(ScopedFd&&) = delete;
+
+  [[nodiscard]] int Get() const { return fd_; }
+
+  void Close() noexcept {
+    if (fd_ >= 0) {
+      static_cast<void>(::close(fd_));
+      fd_ = -1;
+    }
+  }
+
+ private:
+  int fd_ = -1;
+};
+
+void KillAndReap(pid_t pid) {
+  static_cast<void>(::kill(pid, SIGKILL));
+  int status = 0;
+  pid_t waited = -1;
+  do {
+    waited = ::waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+}
+
+int ReapChildUntil(pid_t pid, std::chrono::steady_clock::time_point deadline) {
+  while (true) {
+    int status = 0;
+    const pid_t kResult = ::waitpid(pid, &status, WNOHANG);
+    if (kResult == pid) {
+      return status;
+    }
+    if (kResult < 0 && errno != EINTR) {
+      return -1;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      KillAndReap(pid);
+      return -1;
+    }
+    static_cast<void>(::poll(nullptr, 0, 1));
+  }
+}
+
+std::optional<pid_t> SpawnIwLink(const char* iw, const std::string& iface,
+                                 int child_stdout_fd) {
+  posix_spawn_file_actions_t actions;
+  if (::posix_spawn_file_actions_init(&actions) != 0) {
+    return std::nullopt;
+  }
+  int action_rc = ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
+                                                     "/dev/null", O_RDONLY, 0);
+  if (action_rc == 0) {
+    action_rc = ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
+                                                   "/dev/null", O_WRONLY, 0);
+  }
+  if (action_rc == 0) {
+    action_rc = ::posix_spawn_file_actions_adddup2(&actions, child_stdout_fd,
+                                                   STDOUT_FILENO);
+  }
+  if (action_rc != 0) {
+    static_cast<void>(::posix_spawn_file_actions_destroy(&actions));
+    return std::nullopt;
+  }
+
+  std::string arg_path = iw;
+  std::string arg_dev = "dev";
+  std::string arg_iface = iface;
+  std::string arg_link = "link";
+  std::array<char*, 5> argv = {
+      arg_path.data(), arg_dev.data(), arg_iface.data(),
+      arg_link.data(), nullptr,
+  };
+  pid_t pid = -1;
+  const int kSpawnRc = ::posix_spawn(&pid, arg_path.c_str(), &actions, nullptr,
+                                     argv.data(), environ);
+  static_cast<void>(::posix_spawn_file_actions_destroy(&actions));
+  if (kSpawnRc != 0 || pid <= 0) {
+    return std::nullopt;
+  }
+  return pid;
+}
+
+bool ReadProcessOutput(int fd, std::chrono::steady_clock::time_point deadline,
+                       std::string* output) {
+  std::array<char, 4096> buffer{};
+  while (true) {
+    const auto kNow = std::chrono::steady_clock::now();
+    if (kNow >= deadline) {
+      return false;
+    }
+    const auto kRemaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - kNow)
+            .count();
+    const int kPollMs = std::max(1, static_cast<int>(kRemaining));
+    pollfd descriptor{};
+    descriptor.fd = fd;
+    descriptor.events = POLLIN;
+    const int kPoll = ::poll(&descriptor, 1, kPollMs);
+    if (kPoll < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (kPoll == 0) {
+      return false;
+    }
+    const ssize_t kRead = ::read(fd, buffer.data(), buffer.size());
+    if (kRead < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (kRead == 0) {
+      return true;
+    }
+    if (output->size() + static_cast<std::size_t>(kRead) > kIwMaxOutputBytes) {
+      return false;
+    }
+    output->append(buffer.data(), static_cast<std::size_t>(kRead));
+  }
+}
+
+// Safe direct-exec probe: fixed iw candidates, argv only, no shell, bounded
+// output and timeout, and deterministic child reaping on every path.
+std::string RunIwDevLink(const std::string& iface) {
+  if (!ValidIwInterfaceName(iface)) {
+    return {};
+  }
+  const char* const kIw = FindIwExecutable();
+  if (kIw == nullptr) {
+    return {};
+  }
+  std::array<int, 2> pipe_fds = {-1, -1};
+  if (::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
+    return {};
+  }
+  ScopedFd read_fd(pipe_fds[0]);
+  ScopedFd write_fd(pipe_fds[1]);
+
+  const std::optional<pid_t> kPid = SpawnIwLink(kIw, iface, write_fd.Get());
+  if (!kPid.has_value()) {
+    return {};
+  }
+  write_fd.Close();
+
+  const auto kDeadline = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(kIwTimeoutMs);
+  std::string output;
+  if (!ReadProcessOutput(read_fd.Get(), kDeadline, &output)) {
+    KillAndReap(*kPid);
+    return {};
+  }
+  const int kStatus = ReapChildUntil(*kPid, kDeadline);
+  if (kStatus < 0 || !WIFEXITED(kStatus) || WEXITSTATUS(kStatus) != 0) {
+    return {};
+  }
+  return output;
+}
+
+std::string ParseIwBitrateValue(std::string_view text) {
+  const std::string_view kValue = TrimAsciiWhitespace(text);
+  const auto kNumberEnd = kValue.find_first_of(" \t");
+  if (kNumberEnd == std::string_view::npos || kNumberEnd + 1 >= kValue.size()) {
+    return {};
+  }
+  const std::string_view kNumber = kValue.substr(0, kNumberEnd);
+  const std::string_view kRest =
+      TrimAsciiWhitespace(kValue.substr(kNumberEnd + 1));
+  const auto kUnitEnd = kRest.find_first_of(" \t");
+  const std::string_view kUnit = kRest.substr(0, kUnitEnd);
+  if (kUnit != "MBit/s") {
+    return {};
+  }
+  return NetworkMonitor::NormalizeLinkSpeed(kNumber);
+}
 
 std::string NetInterfaceName(const std::string& line, std::size_t colon) {
   const auto kFirst = line.find_first_not_of(' ');
@@ -325,26 +570,153 @@ std::string NetworkMonitor::ParseNetTypeLabel(const std::string& arphrd_code,
   return arphrd_code;
 }
 
-NetStaticInfo NetworkMonitor::GetNetStaticInfo(const std::string& iface) {
+std::string NetworkMonitor::NormalizeLinkSpeed(std::string_view raw) {
+  const std::string_view kText = TrimAsciiWhitespace(raw);
+  if (kText.empty()) {
+    return {};
+  }
+  const auto kDot = kText.find('.');
+  std::string_view integer = kText;
+  std::string_view fraction;
+  if (kDot != std::string_view::npos) {
+    if (kText.find('.', kDot + 1) != std::string_view::npos) {
+      return {};
+    }
+    integer = kText.substr(0, kDot);
+    fraction = kText.substr(kDot + 1);
+    if (integer.empty() || fraction.empty()) {
+      return {};
+    }
+  }
+  for (char ch : integer) {
+    if (ch < '0' || ch > '9') {
+      return {};
+    }
+  }
+  for (char ch : fraction) {
+    if (ch < '0' || ch > '9') {
+      return {};
+    }
+  }
+  const auto kFirstNonZero = integer.find_first_not_of('0');
+  if (kFirstNonZero == std::string_view::npos) {
+    integer = "0";
+  } else {
+    integer.remove_prefix(kFirstNonZero);
+  }
+  const auto kLastNonZero = fraction.find_last_not_of('0');
+  if (kLastNonZero == std::string_view::npos) {
+    fraction = {};
+  } else {
+    fraction = fraction.substr(0, kLastNonZero + 1);
+  }
+  if (integer == "0" && fraction.empty()) {
+    return {};
+  }
+  if (integer.size() > 9U) {
+    return {};
+  }
+  std::string out(integer);
+  if (!fraction.empty()) {
+    out.push_back('.');
+    out.append(fraction.data(), fraction.size());
+  }
+  return out;
+}
+
+std::string NetworkMonitor::NormalizeDuplex(std::string_view raw) {
+  const std::string_view kText = TrimAsciiWhitespace(raw);
+  std::string lower(kText);
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+  if (lower == "full" || lower == "half") {
+    return lower;
+  }
+  return {};
+}
+
+std::string NetworkMonitor::ParseIwLinkSpeed(std::string_view iw_link_output) {
+  std::string rx;
+  std::string tx;
+  std::string legacy;
+  std::istringstream stream{std::string(iw_link_output)};
+  std::string line;
+  while (std::getline(stream, line)) {
+    const std::string_view kLine = TrimAsciiWhitespace(line);
+    const auto kColon = kLine.find(':');
+    if (kColon == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view kKey = TrimAsciiWhitespace(kLine.substr(0, kColon));
+    const bool kRx = kKey == "rx bitrate";
+    const bool kTx = kKey == "tx bitrate";
+    if (!kRx && !kTx && kKey != "bitrate") {
+      continue;
+    }
+    const std::string kRate = ParseIwBitrateValue(kLine.substr(kColon + 1));
+    if (kRate.empty()) {
+      continue;
+    }
+    if (kRx) {
+      if (rx.empty()) {
+        rx = kRate;
+      }
+    } else if (kTx) {
+      if (tx.empty()) {
+        tx = kRate;
+      }
+    } else if (legacy.empty()) {
+      legacy = kRate;
+    }
+  }
+  if (!rx.empty() && !tx.empty()) {
+    return rx + "/" + tx;
+  }
+  if (!rx.empty()) {
+    return rx;
+  }
+  if (!tx.empty()) {
+    return tx;
+  }
+  return legacy;
+}
+
+NetStaticInfo NetworkMonitor::GetNetStaticInfoFrom(
+    const std::string& sysfs_root, const std::string& iface,
+    IwLinkProbe iw_link_probe) {
   NetStaticInfo info;
   info.interface = iface;
-  if (iface.empty()) {
+  if (!SafeSysfsInterfaceName(iface)) {
     return info;
   }
-  const std::string kBase = "/sys/class/net/" + iface;
+  const std::string kBase = sysfs_root + "/" + iface;
+  const bool kHasWireless = ::access((kBase + "/wireless").c_str(), F_OK) == 0;
   info.driver = PathBase(SymlinkTarget(kBase + "/device/driver"));
-  info.type =
-      ParseNetTypeLabel(ReadSysfsLine(kBase + "/type"),
-                        access((kBase + "/wireless").c_str(), F_OK) == 0);
+  info.type = ParseNetTypeLabel(ReadSysfsLine(kBase + "/type"), kHasWireless);
   info.bus = PathBase(SymlinkTarget(kBase + "/device"));
   info.vendor_id = ReadSysfsLine(kBase + "/device/vendor");
   info.device_id = ReadSysfsLine(kBase + "/device/device");
   info.mac = ReadSysfsLine(kBase + "/address");
   info.mtu = ReadSysfsLine(kBase + "/mtu");
   info.operstate = ReadSysfsLine(kBase + "/operstate");
-  info.speed = ReadSysfsLine(kBase + "/speed");
-  info.duplex = ReadSysfsLine(kBase + "/duplex");
+  info.speed = NormalizeLinkSpeed(ReadSysfsLine(kBase + "/speed"));
+  info.duplex = NormalizeDuplex(ReadSysfsLine(kBase + "/duplex"));
+  if (info.speed.empty() && kHasWireless && iw_link_probe != nullptr) {
+    info.speed = ParseIwLinkSpeed(iw_link_probe(iface));
+  }
+  if (info.duplex.empty() && kHasWireless && !info.speed.empty()) {
+    // mac80211 does not expose an ethtool duplex attribute. A known Wi-Fi
+    // link rate means the interface is associated, so report full duplex.
+    info.duplex = "full";
+  }
   return info;
+}
+
+NetStaticInfo NetworkMonitor::GetNetStaticInfo(const std::string& iface) {
+  return GetNetStaticInfoFrom("/sys/class/net", iface, RunIwDevLink);
 }
 
 }  // namespace tauriel

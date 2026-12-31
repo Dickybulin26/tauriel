@@ -233,6 +233,30 @@ bool CleanerLayoutFits(QWidget* page, bool expect_progress = false) {
   return true;
 }
 
+bool ValidNetSpeedText(const QString& text) {
+  const QString kSuffix = QStringLiteral(" MBIT/S");
+  if (!text.endsWith(kSuffix)) {
+    return false;
+  }
+  const QString kValue = text.left(text.size() - kSuffix.size());
+  const QStringList kParts = kValue.split(QLatin1Char('/'));
+  if (kParts.isEmpty() || kParts.size() > 2) {
+    return false;
+  }
+  for (const QString& part : kParts) {
+    const std::string kCanonical =
+        tauriel::NetworkMonitor::NormalizeLinkSpeed(part.toStdString());
+    if (kCanonical.empty() || QString::fromStdString(kCanonical) != part) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidDisplayedNetSpeed(const QString& text) {
+  return text == QStringLiteral("n/a") || ValidNetSpeedText(text);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -455,6 +479,10 @@ int main(int argc, char** argv) {
   CHECK(net_conn->text() == QStringLiteral("CONNECTED") ||
         net_conn->text() == QStringLiteral("DISCONNECTED") ||
         net_conn->text() == QStringLiteral("n/a"));
+  auto* net_speed = dash->findChild<QLabel*>(QStringLiteral("netSpeed"));
+  CHECK(net_speed != nullptr);
+  CHECK(ValidDisplayedNetSpeed(net_speed->text()));
+  const QString kOriginalSpeed = net_speed->text();
   auto* net_chart_parent =
       dash->findChild<QWidget*>(QStringLiteral("netChart"));
   CHECK(net_chart_parent != nullptr);
@@ -470,9 +498,11 @@ int main(int argc, char** argv) {
     QApplication::processEvents();
     CHECK(net_select->currentText() == QStringLiteral("lo"));
     CHECK(net_sub_label->text() == QStringLiteral("LO"));
+    CHECK(net_speed->text() == QStringLiteral("n/a"));
     net_select->setCurrentIndex(net_select->findText(kOriginalIface));
     QApplication::processEvents();
     CHECK(net_sub_label->text() == kOriginalIface.toUpper());
+    CHECK(net_speed->text() == kOriginalSpeed);
   }
   // Compact must never clip text: legends keep their full advance width and
   // the button keeps its sizeHint, or the label renders mid-word ("SYSTE").
@@ -540,6 +570,11 @@ int main(int argc, char** argv) {
   accessor_chart.SetSeries({1.0, 2.5});
   accessor_chart.SetBadgeSuffix(QStringLiteral(" MB/s"));
   CHECK(accessor_chart.BadgeText() == QStringLiteral("2.5 MB/s"));
+  accessor_chart.SetSeries({0.002});
+  CHECK(accessor_chart.BadgeText() == QStringLiteral("0.002 MB/s"));
+  CHECK(tauriel::FormatChartNumber(0.0) == QStringLiteral("0.0"));
+  CHECK(tauriel::FormatChartNumber(0.04) == QStringLiteral("0.04"));
+  CHECK(tauriel::FormatChartNumber(2.5) == QStringLiteral("2.5"));
   tauriel::HeatmapGrid heat;
   CHECK(heat.sizeHint() == QSize(200, 14));
   heat.SetCellSize(10, 2);
@@ -585,6 +620,8 @@ int main(int argc, char** argv) {
   for (QLabel* sub : kDashSubs) {
     CHECK(sub->isVisible());
   }
+  CHECK(net_speed->isVisible());
+  CHECK(ValidDisplayedNetSpeed(net_speed->text()));
 
   QWidget* gpu_card = nullptr;
   for (QWidget* card : dash->findChildren<QWidget*>(QStringLiteral("card"))) {
@@ -1074,6 +1111,28 @@ int main(int argc, char** argv) {
       net_dialog->findChild<QTableWidget*>(QStringLiteral("netDetailTable"));
   CHECK(net_table != nullptr);
   CHECK(net_table->rowCount() == 11);  // spec row list, all present
+  bool has_speed_value = false;
+  bool has_duplex_value = false;
+  for (int r = 0; r < net_table->rowCount(); ++r) {
+    QTableWidgetItem* field_cell = net_table->item(r, 0);
+    QTableWidgetItem* value_cell = net_table->item(r, 1);
+    if (field_cell == nullptr || value_cell == nullptr) {
+      continue;
+    }
+    if (field_cell->text() == QStringLiteral("SPEED")) {
+      has_speed_value = true;
+      CHECK(value_cell->text() == QStringLiteral("(not available)") ||
+            ValidNetSpeedText(value_cell->text()));
+    }
+    if (field_cell->text() == QStringLiteral("DUPLEX")) {
+      has_duplex_value = true;
+      CHECK(value_cell->text() == QStringLiteral("(not available)") ||
+            value_cell->text() == QStringLiteral("full") ||
+            value_cell->text() == QStringLiteral("half"));
+    }
+  }
+  CHECK(has_speed_value);
+  CHECK(has_duplex_value);
   // System Info is a six-tile bento grid; values stay inside their tiles.
   const auto kBentoTiles =
       dash->findChildren<QWidget*>(QStringLiteral("sysBentoTile"));

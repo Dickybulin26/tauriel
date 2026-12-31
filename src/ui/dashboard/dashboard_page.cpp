@@ -139,6 +139,10 @@ QString FormatNetBytes(std::uint64_t bytes) {
       .arg(QString::fromLatin1(kUnits[unit]));
 }
 
+QString FormatNetRate(double mb_s) {
+  return FormatChartNumber(mb_s) + QStringLiteral(" MB/s");
+}
+
 const NetInterfaceInfo* FindNetInterface(
     const std::vector<NetInterfaceInfo>& rows, const std::string& name) {
   for (const NetInterfaceInfo& row : rows) {
@@ -463,6 +467,7 @@ QGridLayout* DashboardPage::BuildBottomRow() {
   add_net_meta(1, tr("OPERSTATE"), &net_state_);
   add_net_meta(2, tr("SPEED"), &net_speed_);
   add_net_meta(3, tr("CONNECTION"), &net_conn_);
+  net_speed_->setObjectName(QStringLiteral("netSpeed"));
   net_conn_->setObjectName(QStringLiteral("netConn"));
   network.body->addWidget(net_meta);
   auto* network_legend = new QHBoxLayout;
@@ -733,10 +738,8 @@ void DashboardPage::UpdateNetworkDisplay() {
     net_chart_->SetSecondarySeries(kTxIt == net_tx_histories_.end()
                                        ? std::vector<double>{}
                                        : ToVector(kTxIt->second));
-    rx_value_->setText(
-        QStringLiteral("%1 MB/s").arg(net_info->rx_mb_s, 0, 'f', 1));
-    tx_value_->setText(
-        QStringLiteral("%1 MB/s").arg(net_info->tx_mb_s, 0, 'f', 1));
+    rx_value_->setText(FormatNetRate(net_info->rx_mb_s));
+    tx_value_->setText(FormatNetRate(net_info->tx_mb_s));
   }
   if (!net_route_.available) {
     net_conn_->setText(QStringLiteral("n/a"));
@@ -1031,11 +1034,9 @@ void DashboardPage::ShowNetDetail() {
         new QTableWidgetItem(addresses.isEmpty() ? tr("(not available)")
                                                  : addresses));
     ifaces_table->setItem(kRow, 3,
-                          new QTableWidgetItem(QStringLiteral("%1 MB/s").arg(
-                              row.rx_mb_s, 0, 'f', 1)));
+                          new QTableWidgetItem(FormatNetRate(row.rx_mb_s)));
     ifaces_table->setItem(kRow, 4,
-                          new QTableWidgetItem(QStringLiteral("%1 MB/s").arg(
-                              row.tx_mb_s, 0, 'f', 1)));
+                          new QTableWidgetItem(FormatNetRate(row.tx_mb_s)));
     ifaces_table->setItem(kRow, 5,
                           new QTableWidgetItem(FormatNetBytes(row.rx_bytes)));
     ifaces_table->setItem(kRow, 6,
@@ -1076,7 +1077,8 @@ void DashboardPage::ShowNetDetail() {
   add_row(tr("MAC"), kNet.mac);
   add_row(tr("MTU"), kNet.mtu);
   add_row(tr("OPERSTATE"), kNet.operstate);
-  add_row(tr("SPEED"), kNet.speed);
+  add_row(tr("SPEED"),
+          kNet.speed.empty() ? kNet.speed : kNet.speed + " MBIT/S");
   add_row(tr("DUPLEX"), kNet.duplex);
   main_layout->addWidget(table, 1);
 
