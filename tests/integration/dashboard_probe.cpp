@@ -30,6 +30,7 @@
 #include <QTableWidget>
 #include <QThread>
 #include <QTimer>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <csignal>
@@ -231,6 +232,60 @@ bool CleanerLayoutFits(QWidget* page, bool expect_progress = false) {
     }
   }
   return true;
+}
+
+bool CardContentsFit(QWidget* card) {
+  const QRect kCardRect(card->mapToGlobal(QPoint(0, 0)), card->size());
+  const auto kChildren = card->findChildren<QWidget*>();
+  for (QWidget* child : kChildren) {
+    if (!child->isVisible()) {
+      continue;
+    }
+    const QRect kChildRect(child->mapToGlobal(QPoint(0, 0)), child->size());
+    if (!kCardRect.contains(kChildRect)) {
+      return false;
+    }
+  }
+  for (int i = 0; i < kChildren.size(); ++i) {
+    QWidget* first = kChildren.at(i);
+    if (!first->isVisible()) {
+      continue;
+    }
+    const QRect kFirstRect(first->mapToGlobal(QPoint(0, 0)), first->size());
+    for (int j = i + 1; j < kChildren.size(); ++j) {
+      QWidget* second = kChildren.at(j);
+      if (!second->isVisible() || first->isAncestorOf(second) ||
+          second->isAncestorOf(first)) {
+        continue;
+      }
+      const QRect kSecondRect(second->mapToGlobal(QPoint(0, 0)),
+                              second->size());
+      if (kFirstRect.intersects(kSecondRect)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool DashboardLayoutFits(QWidget* dash) {
+  if (dash == nullptr) {
+    return false;
+  }
+  auto* page = dash->findChild<QWidget*>(QStringLiteral("dashboardPage"));
+  if (page == nullptr || !page->isVisible()) {
+    return false;
+  }
+  const QRect kPageRect(page->mapToGlobal(QPoint(0, 0)), page->size());
+  const auto kCards = page->findChildren<QWidget*>(QStringLiteral("card"));
+  const auto kCardFits = [&kPageRect](QWidget* card) {
+    if (!card->isVisible()) {
+      return true;
+    }
+    const QRect kCardRect(card->mapToGlobal(QPoint(0, 0)), card->size());
+    return kPageRect.contains(kCardRect) && CardContentsFit(card);
+  };
+  return std::ranges::all_of(kCards, kCardFits);
 }
 
 }  // namespace
@@ -545,6 +600,7 @@ int main(int argc, char** argv) {
   heat.SetCellSize(10, 2);
   heat.SetCells({{0.5, 0.5}, {-1.0, 0.5}});
   CHECK(heat.sizeHint() == QSize(22, 22));
+  CHECK(heat.minimumSizeHint() == QSize(24, 24));
   tauriel::DonutChart donut;
   CHECK(donut.minimumSizeHint() == QSize(120, 120));
   donut.SetMinSide(80);
@@ -552,21 +608,9 @@ int main(int argc, char** argv) {
   if (argc > 4) {
     dash->grab().save(QString::fromLocal8Bit(argv[4]));
   }
-  // No sibling widgets overlap inside any card at the compact floor.
-  for (QWidget* card : dash->findChildren<QWidget*>(QStringLiteral("card"))) {
-    const auto kIds = card->findChildren<QWidget*>();
-    for (QWidget* a : kIds) {
-      for (QWidget* b : kIds) {
-        if (a == b || a->isAncestorOf(b) || b->isAncestorOf(a) ||
-            !a->isVisible() || !b->isVisible()) {
-          continue;
-        }
-        const QRect kRa(a->mapToGlobal(QPoint(0, 0)), a->size());
-        const QRect kRb(b->mapToGlobal(QPoint(0, 0)), b->size());
-        CHECK(!kRa.intersects(kRb));
-      }
-    }
-  }
+  // Every card stays inside the page and no sibling widgets overlap inside
+  // any card at the compact floor.
+  CHECK(DashboardLayoutFits(dash));
   // Below 900x720 the dashboard is replaced by one centered message over a
   // solid background, so a 938x494 window never shows clipped widgets.
   dash->resize(938, 494);
@@ -652,6 +696,28 @@ int main(int argc, char** argv) {
   if (argc > 1) {
     dash->grab().save(QString::fromLocal8Bit(argv[1]));
   }
+
+  // A normal tiled window (1580x844, 1080p at 1.2 scale) must stay in full
+  // mode and keep every telemetry line instead of switching to compact.
+  dash->resize(1580, 844);
+  QApplication::processEvents();
+  QApplication::processEvents();
+  CHECK(!too_small->isVisible());
+  CHECK(DashboardLayoutFits(dash));
+  for (const char* name :
+       {"cardSub", "statMeta", "cardNote", "legend", "legendValue"}) {
+    for (QLabel* label :
+         dashboard_page->findChildren<QLabel*>(QString::fromLatin1(name))) {
+      CHECK(label->isVisible());
+    }
+  }
+  for (QWidget* strip :
+       dashboard_page->findChildren<QWidget*>(QStringLiteral("statStrip"))) {
+    CHECK(strip->isVisible());
+  }
+  dash->resize(1180, 864);
+  QApplication::processEvents();
+  QApplication::processEvents();
 
   // Five nav buttons in visual order: Dashboard, Apps, Storage, Cleaner,
   // Settings; labels come from the Dashboard translation context.
@@ -837,6 +903,29 @@ int main(int argc, char** argv) {
   CHECK(!QFile::exists(
       QString::fromStdString(kBetaFile.string())));  // Yes removes it
   CHECK(startup->rowCount() == 3);
+
+  // Full mode at the tiled height and at the 820px boundary: all three
+  // tables keep their full minimums and stay inside their cards.
+  const std::array kTableMins = {
+      std::pair<const char*, int>{"pkgTable", 320},
+      std::pair<const char*, int>{"procTable", 320},
+      std::pair<const char*, int>{"startupTable", 160},
+  };
+  for (const QSize& size : {QSize(1580, 844), QSize(1580, 820)}) {
+    dash->resize(size);
+    QApplication::processEvents();
+    QApplication::processEvents();
+    for (const auto& [kName, kMinHeight] : kTableMins) {
+      auto* table = dash->findChild<QTableWidget*>(QString::fromUtf8(kName));
+      CHECK(table != nullptr);
+      CHECK(table->isVisible());
+      CHECK(table->minimumHeight() == kMinHeight);
+      auto* card = table->parentWidget();
+      CHECK(card != nullptr);
+      const QRect kCardRect(QPoint(0, 0), card->size());
+      CHECK(kCardRect.contains(table->geometry()));
+    }
+  }
 
   // Compact floor: at 900x720 every apps-page table stays inside its card.
   dash->resize(900, 720);

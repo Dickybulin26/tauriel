@@ -236,21 +236,26 @@ void DashboardPage::SetCompact(bool compact) {
     if (body == nullptr) {
       continue;
     }
+    // Full mode keeps every telemetry line visible in a tiled 1580x844
+    // window (1080p at 1.2 scale), so its chrome is denser than compact.
     body->setContentsMargins(compact ? QMargins(10, 8, 10, 10)
-                                     : QMargins(16, 14, 16, 16));
-    body->setSpacing(compact ? 7 : 12);
+                                     : QMargins(14, 10, 14, 12));
+    body->setSpacing(compact ? 7 : 8);
   }
   // QLayout::setSpacing invalidates unconditionally; a no-op write here would
   // re-enter the layout activation during show and poison the cached minimum.
-  const int kPageSpacing = compact ? 8 : 14;
+  const int kPageSpacing = compact ? 8 : 10;
   if (layout()->spacing() != kPageSpacing) {
     layout()->setSpacing(kPageSpacing);
   }
 
-  cpu_chart_->SetMinHeight(compact ? 70 : 150);
-  net_chart_->SetMinHeight(compact ? 70 : 110);
+  cpu_chart_->SetMinHeight(70);
+  net_chart_->SetMinHeight(compact ? 70 : 50);
 
-  core_heat_->SetCellSize(compact ? 9 : 14, compact ? 2 : 3);
+  // Heatmaps paint cells scaled to their allocated height and can shrink
+  // below sizeHint, so dense core counts cannot push cards out of bounds.
+  // The CPU grid uses smaller cells in full mode; the GPU grid stays fixed.
+  core_heat_->SetCellSize(compact ? 9 : 7, compact ? 2 : 1);
   gpu_heat_->SetCellSize(compact ? 9 : 14, compact ? 2 : 3);
 
   hair_->setFixedHeight(compact ? 40 : 48);
@@ -506,6 +511,7 @@ QGridLayout* DashboardPage::BuildBottomRow() {
   auto gpu = MakeCard(tr("GPU"), "", this);
   gpu_sub_ = gpu.subtitle;
   gpu_heat_ = new HeatmapGrid;
+  gpu_heat_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
   gpu.body->addWidget(gpu_heat_);
   AddAxis(gpu.body, {"-2m", "-1m30s", "-1m", "-30s", "now"});
   auto* gpu_legend = new QHBoxLayout;

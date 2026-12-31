@@ -168,7 +168,10 @@ void AreaChart::paintEvent(QPaintEvent* event) {
 }
 
 HeatmapGrid::HeatmapGrid(QWidget* parent) : QWidget(parent) {
-  setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  // Cells scale to the widget height; allow shrinking below sizeHint so a
+  // high core count cannot force the card layout past its bounds.
+  setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+  setMinimumHeight(24);
 }
 
 void HeatmapGrid::SetCells(const std::vector<std::vector<double>>& cells) {
@@ -192,6 +195,8 @@ QSize HeatmapGrid::sizeHint() const {
   }
   return {(kCols * (cell_ + gap_)) - gap_, (kRows * (cell_ + gap_)) - gap_};
 }
+
+QSize HeatmapGrid::minimumSizeHint() const { return {24, 24}; }
 
 void HeatmapGrid::paintEvent(QPaintEvent* event) {
   QPainter painter(this);

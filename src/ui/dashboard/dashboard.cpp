@@ -56,7 +56,7 @@ QPixmap BrandPixmap(int size) {
 constexpr int kCompactMinWidth = 900;
 constexpr int kCompactMinHeight = 720;
 constexpr int kFullMinWidth = 1159;
-constexpr int kFullMinHeight = 864;
+constexpr int kFullMinHeight = 820;
 
 }  // namespace
 

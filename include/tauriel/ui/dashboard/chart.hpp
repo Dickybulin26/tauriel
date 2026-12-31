@@ -39,6 +39,7 @@ class HeatmapGrid : public QWidget {
   void SetCells(const std::vector<std::vector<double>>& cells);
   void SetCellSize(int cell, int gap);
   [[nodiscard]] QSize sizeHint() const override;
+  [[nodiscard]] QSize minimumSizeHint() const override;
 
  protected:
   void paintEvent(QPaintEvent* event) override;
