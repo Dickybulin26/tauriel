@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tauriel {
@@ -47,8 +48,9 @@ struct NetConnectionStatus {
 };
 
 // Static sysfs info of one interface for the detail dialog. Empty fields
-// mean the file or symlink is absent; the UI renders them as
-// (not available), never faked.
+// mean absent data; the UI renders them as (not available), never faked.
+// speed is a positive decimal number for wired links or an "rx/tx" Wi-Fi
+// bitrate pair; duplex is "full" or "half".
 struct NetStaticInfo {
   std::string interface;
   std::string driver;  // basename of device/driver symlink, "" when absent
@@ -65,6 +67,9 @@ struct NetStaticInfo {
 
 class NetworkMonitor {
  public:
+  // Raw `iw dev <iface> link` output for the wireless rate fallback.
+  using IwLinkProbe = std::string (*)(const std::string& iface);
+
   NetRate GetNetworkIo();
   // Samples every interface from /proc/net/dev with a per-interface delta
   // baseline; proc_net_dev exists for fixture tests.
@@ -79,8 +84,20 @@ class NetworkMonitor {
   static NetConnectionStatus GetNetworkRoute();
 
   // One interface's static sysfs facts for the detail dialog. Pure reads of
-  // /sys/class/net/<iface>/, on demand only, absent values stay "".
+  // /sys/class/net/<iface>/, on demand only, absent values stay "". Sysfs
+  // speed/duplex sentinels (-1, 0, unknown) are normalized to "", and Wi-Fi
+  // links without a sysfs speed fall back to the `iw` link bitrate.
   static NetStaticInfo GetNetStaticInfo(const std::string& iface);
+  // Same as GetNetStaticInfo with an injectable sysfs root and wireless
+  // probe for fixture tests; a null probe disables the wireless fallback.
+  static NetStaticInfo GetNetStaticInfoFrom(
+      const std::string& sysfs_root, const std::string& iface,
+      IwLinkProbe iw_link_probe = nullptr);
+  // Pure helpers: canonical positive decimal rates, duplex normalization,
+  // and `iw dev <iface> link` bitrate parsing. Invalid input yields "".
+  static std::string NormalizeLinkSpeed(std::string_view raw);
+  static std::string NormalizeDuplex(std::string_view raw);
+  static std::string ParseIwLinkSpeed(std::string_view iw_link_output);
   // ARPHRD type code + wireless-dir flag to a display label. Pure, no I/O.
   static std::string ParseNetTypeLabel(const std::string& arphrd_code,
                                        bool has_wireless);
