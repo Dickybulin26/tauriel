@@ -236,21 +236,26 @@ void DashboardPage::SetCompact(bool compact) {
     if (body == nullptr) {
       continue;
     }
+    // Full mode keeps every telemetry line visible in a tiled 1580x844
+    // window (1080p at 1.2 scale), so its chrome is denser than compact.
     body->setContentsMargins(compact ? QMargins(10, 8, 10, 10)
-                                     : QMargins(16, 14, 16, 16));
-    body->setSpacing(compact ? 7 : 12);
+                                     : QMargins(14, 10, 14, 12));
+    body->setSpacing(compact ? 7 : 8);
   }
   // QLayout::setSpacing invalidates unconditionally; a no-op write here would
   // re-enter the layout activation during show and poison the cached minimum.
-  const int kPageSpacing = compact ? 8 : 14;
+  const int kPageSpacing = compact ? 8 : 10;
   if (layout()->spacing() != kPageSpacing) {
     layout()->setSpacing(kPageSpacing);
   }
 
-  cpu_chart_->SetMinHeight(compact ? 70 : 150);
-  net_chart_->SetMinHeight(compact ? 70 : 110);
+  cpu_chart_->SetMinHeight(70);
+  net_chart_->SetMinHeight(compact ? 70 : 50);
 
-  core_heat_->SetCellSize(compact ? 9 : 14, compact ? 2 : 3);
+  // Heatmaps paint cells scaled to their allocated height and can shrink
+  // below sizeHint, so dense core counts cannot push cards out of bounds.
+  // The CPU grid uses smaller cells in full mode; the GPU grid stays fixed.
+  core_heat_->SetCellSize(compact ? 9 : 7, compact ? 2 : 1);
   gpu_heat_->SetCellSize(compact ? 9 : 14, compact ? 2 : 3);
 
   hair_->setFixedHeight(compact ? 40 : 48);
@@ -506,6 +511,7 @@ QGridLayout* DashboardPage::BuildBottomRow() {
   auto gpu = MakeCard(tr("GPU"), "", this);
   gpu_sub_ = gpu.subtitle;
   gpu_heat_ = new HeatmapGrid;
+  gpu_heat_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
   gpu.body->addWidget(gpu_heat_);
   AddAxis(gpu.body, {"-2m", "-1m30s", "-1m", "-30s", "now"});
   auto* gpu_legend = new QHBoxLayout;
@@ -772,12 +778,20 @@ void DashboardPage::RefreshSystem() {
 
 void DashboardPage::RefreshGpu() {
   const GpuInfo kGpu = GpuMonitor::GetGpuInfo();
-  gpu_sub_->setText(kGpu.driver.empty()
-                        ? QStringLiteral("n/a")
-                        : QString::fromStdString(kGpu.driver).toUpper());
-  gpu_util_->setText(
-      kGpu.available ? QStringLiteral("%1%").arg(kGpu.util_percent, 0, 'f', 0)
-                     : QStringLiteral("n/a"));
+  const QString kRawName = !kGpu.model.empty()
+                               ? QString::fromStdString(kGpu.model)
+                               : QString::fromStdString(kGpu.driver);
+  const QString kFullName =
+      kRawName.isEmpty() ? QStringLiteral("n/a") : kRawName.toUpper();
+  QString display_name = kFullName;
+  if (display_name.size() > 48) {
+    display_name = display_name.left(47) + QStringLiteral("…");
+  }
+  gpu_sub_->setToolTip(kRawName.isEmpty() ? QString() : kFullName);
+  gpu_sub_->setText(display_name);
+  gpu_util_->setText(kGpu.util_percent < 0 ? QStringLiteral("n/a")
+                                           : QStringLiteral("%1%").arg(
+                                                 kGpu.util_percent, 0, 'f', 0));
   gpu_vram_->setText(kGpu.vram_percent < 0 ? QStringLiteral("n/a")
                                            : QStringLiteral("%1%").arg(
                                                  kGpu.vram_percent, 0, 'f', 0));
@@ -791,7 +805,9 @@ void DashboardPage::RefreshGpu() {
                                          : QStringLiteral("%1 MHz").arg(
                                                kGpu.clock_mhz, 0, 'f', 0));
 
-  if (kGpu.available && gpu_heat_tick_++ % kHeatSampleEvery == 0) {
+  const bool kHasHeat =
+      kGpu.util_percent >= 0 || kGpu.vram_percent >= 0 || kGpu.gtt_percent >= 0;
+  if (kHasHeat && gpu_heat_tick_++ % kHeatSampleEvery == 0) {
     // -1 rows (absent vram/gtt sensors) stay n/a cells, never zero.
     gpu_history_.push_back({
         kGpu.util_percent,
