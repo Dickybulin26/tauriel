@@ -772,12 +772,20 @@ void DashboardPage::RefreshSystem() {
 
 void DashboardPage::RefreshGpu() {
   const GpuInfo kGpu = GpuMonitor::GetGpuInfo();
-  gpu_sub_->setText(kGpu.driver.empty()
-                        ? QStringLiteral("n/a")
-                        : QString::fromStdString(kGpu.driver).toUpper());
-  gpu_util_->setText(
-      kGpu.available ? QStringLiteral("%1%").arg(kGpu.util_percent, 0, 'f', 0)
-                     : QStringLiteral("n/a"));
+  const QString kRawName = !kGpu.model.empty()
+                               ? QString::fromStdString(kGpu.model)
+                               : QString::fromStdString(kGpu.driver);
+  const QString kFullName =
+      kRawName.isEmpty() ? QStringLiteral("n/a") : kRawName.toUpper();
+  QString display_name = kFullName;
+  if (display_name.size() > 48) {
+    display_name = display_name.left(47) + QStringLiteral("…");
+  }
+  gpu_sub_->setToolTip(kRawName.isEmpty() ? QString() : kFullName);
+  gpu_sub_->setText(display_name);
+  gpu_util_->setText(kGpu.util_percent < 0 ? QStringLiteral("n/a")
+                                           : QStringLiteral("%1%").arg(
+                                                 kGpu.util_percent, 0, 'f', 0));
   gpu_vram_->setText(kGpu.vram_percent < 0 ? QStringLiteral("n/a")
                                            : QStringLiteral("%1%").arg(
                                                  kGpu.vram_percent, 0, 'f', 0));
@@ -791,7 +799,9 @@ void DashboardPage::RefreshGpu() {
                                          : QStringLiteral("%1 MHz").arg(
                                                kGpu.clock_mhz, 0, 'f', 0));
 
-  if (kGpu.available && gpu_heat_tick_++ % kHeatSampleEvery == 0) {
+  const bool kHasHeat =
+      kGpu.util_percent >= 0 || kGpu.vram_percent >= 0 || kGpu.gtt_percent >= 0;
+  if (kHasHeat && gpu_heat_tick_++ % kHeatSampleEvery == 0) {
     // -1 rows (absent vram/gtt sensors) stay n/a cells, never zero.
     gpu_history_.push_back({
         kGpu.util_percent,
