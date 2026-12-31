@@ -586,6 +586,69 @@ int main(int argc, char** argv) {
     CHECK(sub->isVisible());
   }
 
+  QWidget* gpu_card = nullptr;
+  for (QWidget* card : dash->findChildren<QWidget*>(QStringLiteral("card"))) {
+    auto* title = card->findChild<QLabel*>(QStringLiteral("cardTitle"));
+    if (title != nullptr && title->text() == QStringLiteral("GPU")) {
+      gpu_card = card;
+      break;
+    }
+  }
+  CHECK(gpu_card != nullptr);
+  auto* gpu_sub = gpu_card->findChild<QLabel*>(QStringLiteral("cardSub"));
+  CHECK(gpu_sub != nullptr);
+  CHECK(gpu_sub->isVisible());
+  const tauriel::GpuInfo kGpu = tauriel::GpuMonitor::GetGpuInfo();
+  QString expected_gpu_name = kGpu.model.empty()
+                                  ? QString::fromStdString(kGpu.driver)
+                                  : QString::fromStdString(kGpu.model);
+  expected_gpu_name = expected_gpu_name.isEmpty() ? QStringLiteral("n/a")
+                                                  : expected_gpu_name.toUpper();
+  if (expected_gpu_name.size() > 48) {
+    expected_gpu_name = expected_gpu_name.left(47) + QStringLiteral("…");
+  }
+  CHECK(gpu_sub->text() == expected_gpu_name);
+  CHECK(gpu_sub->width() >=
+        gpu_sub->fontMetrics().horizontalAdvance(gpu_sub->text()));
+  auto* dashboard_page =
+      dash->findChild<QWidget*>(QStringLiteral("dashboardPage"));
+  CHECK(dashboard_page != nullptr);
+  const QRect kDashRect(QPoint(0, 0), dashboard_page->size());
+  const QRect kGpuCardRect(gpu_card->mapTo(dashboard_page, QPoint(0, 0)),
+                           gpu_card->size());
+  CHECK(kDashRect.contains(kGpuCardRect));
+
+  const std::array<const char*, 5> kGpuLegendNames = {"UTIL", "VRAM", "GTT",
+                                                      "TEMP", "CLOCK"};
+  const auto kGpuNames =
+      gpu_card->findChildren<QLabel*>(QStringLiteral("legend"));
+  const auto kGpuValues =
+      gpu_card->findChildren<QLabel*>(QStringLiteral("legendValue"));
+  CHECK(kGpuNames.size() == static_cast<qsizetype>(kGpuLegendNames.size()));
+  CHECK(kGpuValues.size() == static_cast<qsizetype>(kGpuLegendNames.size()));
+  const std::array<QString, 5> kExpectedGpuValues = {
+      kGpu.util_percent < 0
+          ? QStringLiteral("n/a")
+          : QStringLiteral("%1%").arg(kGpu.util_percent, 0, 'f', 0),
+      kGpu.vram_percent < 0
+          ? QStringLiteral("n/a")
+          : QStringLiteral("%1%").arg(kGpu.vram_percent, 0, 'f', 0),
+      kGpu.gtt_percent < 0
+          ? QStringLiteral("n/a")
+          : QStringLiteral("%1%").arg(kGpu.gtt_percent, 0, 'f', 0),
+      kGpu.temp_c < 0 ? QStringLiteral("n/a")
+                      : QStringLiteral("%1°C").arg(kGpu.temp_c, 0, 'f', 0),
+      kGpu.clock_mhz < 0
+          ? QStringLiteral("n/a")
+          : QStringLiteral("%1 MHz").arg(kGpu.clock_mhz, 0, 'f', 0),
+  };
+  for (std::size_t i = 0; i < kGpuLegendNames.size(); ++i) {
+    const auto kIndex = static_cast<qsizetype>(i);
+    CHECK(kGpuNames.at(kIndex)->text() ==
+          QString::fromLatin1(kGpuLegendNames[i]));
+    CHECK(kGpuValues.at(kIndex)->text() == kExpectedGpuValues[i]);
+  }
+
   if (argc > 1) {
     dash->grab().save(QString::fromLocal8Bit(argv[1]));
   }

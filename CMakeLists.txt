@@ -17,6 +17,7 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
 option(TAURIEL_STRICT "Treat all warnings as errors" ON)
+option(TAURIEL_BUILD_TESTS "Build the test suite (requires GTest)" ON)
 
 add_compile_options(
   -Wall
@@ -58,7 +59,6 @@ add_compile_definitions(_GLIBCXX_ASSERTIONS)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-find_package(GTest REQUIRED)
 
 set(TAURIEL_BACKEND_SOURCES
   src/core/host_info.cpp
@@ -111,51 +111,54 @@ add_executable(tauriel
 )
 
 target_include_directories(tauriel PRIVATE include)
-target_link_libraries(tauriel PRIVATE Qt6::Widgets PkgConfig::SYSTEMD)
+target_link_libraries(tauriel PRIVATE Qt6::Widgets PkgConfig::SYSTEMD ${CMAKE_DL_LIBS})
 target_compile_definitions(tauriel PRIVATE
   TAURIEL_VERSION="${PROJECT_VERSION}")
 
-enable_testing()
-set(TAURIEL_UNIT_TEST_SOURCES
-  tests/unit/applications/package_manager_test.cpp
-  tests/unit/applications/startup_manager_test.cpp
-  tests/unit/core/host_info_test.cpp
-  tests/unit/core/text_utils_test.cpp
-  tests/unit/hardware/disk_health_test.cpp
-  tests/unit/hardware/disk_info_test.cpp
-  tests/unit/hardware/sensors_test.cpp
-  tests/unit/monitoring/cpu/cpu_monitor_test.cpp
-  tests/unit/monitoring/gpu/gpu_monitor_test.cpp
-  tests/unit/monitoring/memory/memory_monitor_test.cpp
-  tests/unit/monitoring/network/network_monitor_test.cpp
-  tests/unit/monitoring/process/process_monitor_test.cpp
-  tests/unit/monitoring/storage/storage_monitor_test.cpp
-  tests/unit/services/cleaner_service_test.cpp
-  tests/unit/test_helpers.hpp
-)
+if(TAURIEL_BUILD_TESTS)
+  find_package(GTest REQUIRED)
+  enable_testing()
+  set(TAURIEL_UNIT_TEST_SOURCES
+    tests/unit/applications/package_manager_test.cpp
+    tests/unit/applications/startup_manager_test.cpp
+    tests/unit/core/host_info_test.cpp
+    tests/unit/core/text_utils_test.cpp
+    tests/unit/hardware/disk_health_test.cpp
+    tests/unit/hardware/disk_info_test.cpp
+    tests/unit/hardware/sensors_test.cpp
+    tests/unit/monitoring/cpu/cpu_monitor_test.cpp
+    tests/unit/monitoring/gpu/gpu_monitor_test.cpp
+    tests/unit/monitoring/memory/memory_monitor_test.cpp
+    tests/unit/monitoring/network/network_monitor_test.cpp
+    tests/unit/monitoring/process/process_monitor_test.cpp
+    tests/unit/monitoring/storage/storage_monitor_test.cpp
+    tests/unit/services/cleaner_service_test.cpp
+    tests/unit/test_helpers.hpp
+  )
 
-add_executable(system_info_test
-  ${TAURIEL_UNIT_TEST_SOURCES}
-  ${TAURIEL_BACKEND_SOURCES}
-)
-target_include_directories(system_info_test PRIVATE include tests/unit)
-target_link_libraries(system_info_test PRIVATE GTest::gtest_main PkgConfig::SYSTEMD)
-add_test(NAME system_info_test COMMAND system_info_test)
+  add_executable(system_info_test
+    ${TAURIEL_UNIT_TEST_SOURCES}
+    ${TAURIEL_BACKEND_SOURCES}
+  )
+  target_include_directories(system_info_test PRIVATE include tests/unit)
+  target_link_libraries(system_info_test PRIVATE GTest::gtest_main PkgConfig::SYSTEMD ${CMAKE_DL_LIBS})
+  add_test(NAME system_info_test COMMAND system_info_test)
 
-add_executable(dashboard_probe
-  tests/integration/dashboard_probe.cpp
-  ${TAURIEL_BACKEND_SOURCES}
-  ${TAURIEL_UI_SOURCES}
-  ${TAURIEL_UI_HEADERS}
-  resources/theme.qrc
-)
-target_include_directories(dashboard_probe PRIVATE include)
-target_link_libraries(dashboard_probe PRIVATE Qt6::Widgets PkgConfig::SYSTEMD)
-target_compile_definitions(dashboard_probe PRIVATE
-  TAURIEL_VERSION="${PROJECT_VERSION}")
-add_test(NAME dashboard_probe COMMAND dashboard_probe)
-set_tests_properties(dashboard_probe PROPERTIES
-  ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  add_executable(dashboard_probe
+    tests/integration/dashboard_probe.cpp
+    ${TAURIEL_BACKEND_SOURCES}
+    ${TAURIEL_UI_SOURCES}
+    ${TAURIEL_UI_HEADERS}
+    resources/theme.qrc
+  )
+  target_include_directories(dashboard_probe PRIVATE include)
+  target_link_libraries(dashboard_probe PRIVATE Qt6::Widgets PkgConfig::SYSTEMD ${CMAKE_DL_LIBS})
+  target_compile_definitions(dashboard_probe PRIVATE
+    TAURIEL_VERSION="${PROJECT_VERSION}")
+  add_test(NAME dashboard_probe COMMAND dashboard_probe)
+  set_tests_properties(dashboard_probe PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS tauriel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
