@@ -124,7 +124,11 @@ std::string_view PackageManager::GetUpdateTool() {
 
 PackageCommand PackageManager::UpdateCheckCommand(std::string_view tool) {
   if (tool == "pacman") {
-    return {.program = "pacman", .args = {"-Qu"}};
+    // pacman -Qu only sees the local sync DB, which can be stale until
+    // pacman -Sy. checkupdates refreshes a temporary DB without root; its
+    // stderr is a pipe here, so it emits no color without version-specific
+    // flags.
+    return {.program = "checkupdates", .args = {}};
   }
   if (tool == "apt") {
     return {.program = "apt", .args = {"list", "--upgradable"}};
@@ -273,9 +277,11 @@ std::vector<PackageUpdate> PackageManager::ParseUpdates(
     PackageUpdate update;
     bool ok = false;
     if (tool == "pacman") {
-      // "name installed -> available" splits into four whitespace tokens.
+      // "name installed -> available" with an optional "[ignored]" suffix.
       const std::vector<std::string> kTokens = Tokenize(line);
-      if (kTokens.size() == 4 && kTokens[2] == "->") {
+      const bool kIgnoredSuffix =
+          kTokens.size() == 5 && kTokens[4] == "[ignored]";
+      if ((kTokens.size() == 4 || kIgnoredSuffix) && kTokens[2] == "->") {
         update = {
             .name = kTokens[0],
             .installed_version = kTokens[1],
@@ -310,7 +316,9 @@ PackageCommand PackageManager::UpdatePackagesCommand(
   std::vector<std::string> args;
   if (tool == "pacman") {
     program = "pacman";
-    args = {"-S", "--noconfirm"};
+    // Refreshing and upgrading only selected packages is a partial upgrade
+    // on rolling Arch systems; upgrade the full set instead.
+    args = {"-Syu", "--noconfirm"};
   } else if (tool == "apt") {
     program = "apt-get";
     args = {"install", "--only-upgrade", "-y"};
@@ -326,7 +334,9 @@ PackageCommand PackageManager::UpdatePackagesCommand(
   } else {
     return {};
   }
-  args.insert(args.end(), names.begin(), names.end());
+  if (tool != "pacman") {
+    args.insert(args.end(), names.begin(), names.end());
+  }
   if (geteuid() != 0) {
     std::vector<std::string> elevated;
     elevated.reserve(args.size() + 1);
@@ -348,21 +358,37 @@ std::string PackageManager::CommandLine(const PackageCommand& command) {
   return line;
 }
 
-bool PackageManager::UpdateCheckSucceeded(std::string_view tool, int exit_code,
-                                          bool normal_exit) {
+UpdateCheckOutcome PackageManager::ClassifyUpdateCheck(std::string_view tool,
+                                                       int exit_code,
+                                                       bool normal_exit) {
   if (!normal_exit) {
-    return false;
+    return UpdateCheckOutcome::kFailed;
   }
   if (tool == "pacman") {
-    return exit_code == 0 || exit_code == 1;
+    // checkupdates: 0 = updates, 2 = up to date, 1 = sync/error failure.
+    if (exit_code == 0) {
+      return UpdateCheckOutcome::kUpdatesAvailable;
+    }
+    if (exit_code == 2) {
+      return UpdateCheckOutcome::kNoUpdates;
+    }
+    return UpdateCheckOutcome::kFailed;
   }
   if (tool == "dnf") {
-    return exit_code == 0 || exit_code == 100;
+    // dnf check-update: 100 = updates, 0 = up to date, 1 = error.
+    if (exit_code == 100) {
+      return UpdateCheckOutcome::kUpdatesAvailable;
+    }
+    if (exit_code == 0) {
+      return UpdateCheckOutcome::kNoUpdates;
+    }
+    return UpdateCheckOutcome::kFailed;
   }
   if (tool == "apt" || tool == "zypper" || tool == "apk") {
-    return exit_code == 0;
+    return exit_code == 0 ? UpdateCheckOutcome::kSucceeded
+                          : UpdateCheckOutcome::kFailed;
   }
-  return false;
+  return UpdateCheckOutcome::kFailed;
 }
 
 void PackageManager::InvalidateInstalledPackages() {
@@ -418,7 +444,11 @@ std::vector<PackageInfo> QueryInstalledPackages(const std::string& tool) {
 }
 
 DistroInfo PackageManager::GetDistro() {
-  std::ifstream os_release("/etc/os-release");
+  const char* const kOverride = std::getenv("TAURIEL_OS_RELEASE_PATH");
+  const std::string kPath = kOverride != nullptr && kOverride[0] != '\0'
+                                ? std::string{kOverride}
+                                : std::string{"/etc/os-release"};
+  std::ifstream os_release(kPath);
   std::ostringstream buffer;
   buffer << os_release.rdbuf();
   DistroInfo distro = ParseOsRelease(buffer.str());

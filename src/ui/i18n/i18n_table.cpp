@@ -792,6 +792,18 @@ constexpr std::array
             },
             Entry{
                 .context = "tauriel::AppsPage",
+                .source = "UPGRADE SYSTEM",
+                .tr =
+                    {
+                        "PERBARUI SISTEM",
+                        "ترقية النظام",
+                        "METTRE À NIVEAU LE SYSTÈME",
+                        "SYSTEEM UPGRADEN",
+                        "ACTUALIZAR EL SISTEMA",
+                    },
+            },
+            Entry{
+                .context = "tauriel::AppsPage",
                 .source = "UPDATING…",
                 .tr =
                     {
@@ -800,6 +812,30 @@ constexpr std::array
                         "MISE À JOUR…",
                         "BIJWERKEN…",
                         "ACTUALIZANDO…",
+                    },
+            },
+            Entry{
+                .context = "tauriel::AppsPage",
+                .source = "Running full system upgrade…",
+                .tr =
+                    {
+                        "Menjalankan pembaruan sistem penuh…",
+                        "جارٍ تشغيل ترقية شاملة للنظام…",
+                        "Mise à niveau complète du système…",
+                        "Volledige systeemupgrade uitvoeren…",
+                        "Ejecutando actualización completa del sistema…",
+                    },
+            },
+            Entry{
+                .context = "tauriel::AppsPage",
+                .source = "full system upgrade",
+                .tr =
+                    {
+                        "pembaruan sistem penuh",
+                        "ترقية شاملة للنظام",
+                        "mise à niveau complète du système",
+                        "volledige systeemupgrade",
+                        "actualización completa del sistema",
                     },
             },
             Entry{

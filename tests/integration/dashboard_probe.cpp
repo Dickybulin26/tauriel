@@ -53,6 +53,7 @@
 #include "tauriel/monitoring/network/network_monitor.hpp"
 #include "tauriel/monitoring/process/process_monitor.hpp"
 #include "tauriel/monitoring/storage/storage_monitor.hpp"
+#include "tauriel/ui/apps/apps_page.hpp"
 #include "tauriel/ui/dashboard/chart.hpp"
 #include "tauriel/ui/dashboard/dashboard.hpp"
 #include "tauriel/ui/i18n/i18n_table.hpp"
@@ -1236,43 +1237,86 @@ int main(int argc, char** argv) {
   CHECK(tauriel::ApplyLanguage(QStringLiteral("en")));
   CHECK(QGuiApplication::layoutDirection() == Qt::LeftToRight);
 
-  // Uninstall flow behind PATH stubs: no real package manager, no polkit.
+  // Uninstall/update flow behind PATH stubs and an Arch os-release fixture:
+  // no real package manager, no polkit, and host-distro independent.
   const char* env_path = std::getenv("PATH");
   const std::string kOldPath = env_path != nullptr ? env_path : "";
+  const char* env_os_release = std::getenv("TAURIEL_OS_RELEASE_PATH");
+  const bool kHadOsRelease = env_os_release != nullptr;
+  const std::string kOldOsRelease =
+      kHadOsRelease ? env_os_release : std::string{};
+  const std::filesystem::path kOsRelease = kRoot / "os-release";
+  {
+    QFile out(QString::fromStdString(kOsRelease.string()));
+    CHECK(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const std::string kBody =
+        "ID=arch\nID_LIKE=arch\nPRETTY_NAME=\"Arch Linux\"\n";
+    CHECK(out.write(kBody.c_str(), static_cast<qint64>(kBody.size())) > 0);
+    out.close();
+  }
+  CHECK(setenv("TAURIEL_OS_RELEASE_PATH", kOsRelease.c_str(), 1) == 0);
   const std::filesystem::path kStubBin = kRoot / "stub-bin";
   std::filesystem::create_directories(kStubBin, ec);
   CHECK(!ec);
+  auto write_stub = [&kStubBin](const std::string& name,
+                                const std::string& body) {
+    QFile out(QString::fromStdString((kStubBin / name).string()));
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+      return false;
+    }
+    if (out.write(body.c_str(), static_cast<qint64>(body.size())) <= 0) {
+      return false;
+    }
+    out.close();
+    std::error_code perm_ec;
+    std::filesystem::permissions(
+        kStubBin / name,
+        std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read,
+        std::filesystem::perm_options::add, perm_ec);
+    return !perm_ec;
+  };
   const std::string kOkStub = "#!/bin/sh\nexit 0\n";
   const std::string kPacmanStub = R"(#!/bin/sh
 case "$1" in
-  -Qu)
-    printf 'alpha 1.0-1 -> 1.1-1\nbeta 2.0-1 -> 2.1-1\n'
-    exit 0
-    ;;
-  -S)
-    sleep 0.4
+  -Syu)
+    /bin/sleep 0.4
     printf 'updated %s\n' "$*"
     exit 0
     ;;
 esac
 exit 0
 )";
+  const std::filesystem::path kCheckupdatesCount = kRoot / "checkupdates-count";
+  const std::string kCheckupdatesStub =
+      "#!/bin/sh\n"
+      "count_file='" +
+      kCheckupdatesCount.string() +
+      "'\n"
+      "n=0\n"
+      "if [ -r \"$count_file\" ]; then\n"
+      "  read -r n < \"$count_file\"\n"
+      "fi\n"
+      "n=$((n + 1))\n"
+      "printf '%s\\n' \"$n\" > \"$count_file\"\n"
+      "if [ \"$n\" -eq 1 ]; then\n"
+      "  printf 'alpha 1.0-1 -> 1.1-1\\nbeta 2.0-1 -> 2.1-1\\n'\n"
+      "  exit 0\n"
+      "fi\n"
+      "printf 'gamma 3.0-1 -> 3.1-1\\n'\n"
+      "exit 0\n";
   const std::vector<std::pair<std::string, std::string>> kStubs = {
-      {"pacman", kPacmanStub}, {"apt-get", kOkStub},
-      {"rpm", kOkStub},        {"dpkg", kOkStub},
-      {"dpkg-query", kOkStub}, {"pkexec", "#!/bin/sh\nexec \"$@\"\n"},
+      {"pacman", kPacmanStub},
+      {"checkupdates", kCheckupdatesStub},
+      {"apt-get", kOkStub},
+      {"rpm", kOkStub},
+      {"dpkg", kOkStub},
+      {"dpkg-query", kOkStub},
+      {"pkexec", "#!/bin/sh\nexec \"$@\"\n"},
   };
   for (const auto& [kName, kBody] : kStubs) {
-    QFile out(QString::fromStdString((kStubBin / kName).string()));
-    CHECK(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    CHECK(out.write(kBody.c_str(), static_cast<qint64>(kBody.size())) > 0);
-    out.close();
-    std::filesystem::permissions(
-        kStubBin / kName,
-        std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read,
-        std::filesystem::perm_options::add);
+    CHECK(write_stub(kName, kBody));
   }
-  CHECK(setenv("PATH", (kStubBin.string() + ":" + kOldPath).c_str(), 1) == 0);
+  CHECK(setenv("PATH", kStubBin.c_str(), 1) == 0);
 
   nav_apps->click();
   QCoreApplication::processEvents();
@@ -1331,8 +1375,8 @@ exit 0
   CHECK(pkg->rowCount() == 0);  // cache invalidated, stub query is empty
   QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 
-  // Update flow behind PATH stubs: check, pick a subset, run async, hide,
-  // reopen for live progress, and re-check when done.
+  // Update flow behind PATH stubs: fresh checkupdates metadata, full pacman
+  // upgrade, async progress, and a fresh re-check when done.
   auto* update_btn =
       dash->findChild<QPushButton*>(QStringLiteral("updateAvailable"));
   CHECK(update_btn != nullptr);
@@ -1345,6 +1389,11 @@ exit 0
     return dlg != nullptr && dlg->isVisible() && table != nullptr &&
            table->rowCount() == 2;
   }));
+  {
+    QFile count(QString::fromStdString(kCheckupdatesCount.string()));
+    CHECK(count.open(QIODevice::ReadOnly));
+    CHECK(count.readAll().trimmed() == "1");
+  }
   auto* update_dialog =
       dash->findChild<QDialog*>(QStringLiteral("updateDialog"));
   CHECK(update_dialog != nullptr);
@@ -1363,23 +1412,30 @@ exit 0
   auto* update_status =
       dash->findChild<QLabel*>(QStringLiteral("updateStatus"));
   CHECK(update_status != nullptr);
-  CHECK(!update_status->text().isEmpty());
+  CHECK(update_status->text() ==
+        QStringLiteral("2 updates available · full system upgrade"));
   auto* update_progress =
       dash->findChild<QProgressBar*>(QStringLiteral("updateProgress"));
   CHECK(update_progress != nullptr);
   CHECK(!update_progress->isVisible());
-  update_table->item(1, 0)->setCheckState(Qt::Unchecked);
-  QCoreApplication::processEvents();
   auto* update_select_all =
       dash->findChild<QCheckBox*>(QStringLiteral("updateSelectAll"));
   CHECK(update_select_all != nullptr);
-  CHECK(!update_select_all->isChecked());
+  CHECK(update_select_all->isChecked());
+  CHECK(!update_select_all->isEnabled());
+  // Pacman upgrades the full system, so individual rows stay selected.
+  update_table->item(1, 0)->setCheckState(Qt::Unchecked);
+  QCoreApplication::processEvents();
+  CHECK(update_table->item(1, 0)->checkState() == Qt::Checked);
   auto* update_selected =
       dash->findChild<QPushButton*>(QStringLiteral("updateSelected"));
   CHECK(update_selected != nullptr);
+  CHECK(update_selected->text() == QStringLiteral("UPGRADE SYSTEM"));
   update_selected->click();
   CHECK(update_progress->isVisible());
   CHECK(update_btn->text() == QStringLiteral("UPDATING…"));
+  CHECK(update_status->text() ==
+        QStringLiteral("Running full system upgrade…"));
   auto* update_hide =
       dash->findChild<QPushButton*>(QStringLiteral("updateHide"));
   CHECK(update_hide != nullptr);
@@ -1391,16 +1447,27 @@ exit 0
   auto* update_log =
       dash->findChild<QPlainTextEdit*>(QStringLiteral("updateLog"));
   CHECK(update_log != nullptr);
+  CHECK(update_log->toPlainText().contains(
+      QStringLiteral("pacman -Syu --noconfirm")));
   CHECK(WaitFor([&] {
     return update_log->toPlainText().contains(
-        QStringLiteral("updated -S --noconfirm alpha"));
+        QStringLiteral("updated -Syu --noconfirm"));
   }));
   CHECK(!update_log->toPlainText().contains(
-      QStringLiteral("updated -S --noconfirm alpha beta")));
+      QStringLiteral("updated -Syu --noconfirm alpha")));
   CHECK(WaitFor([&] {
-    return update_btn->text() == QStringLiteral("2 UPDATES AVAILABLE") &&
+    return update_btn->text() == QStringLiteral("1 UPDATES AVAILABLE") &&
            !update_progress->isVisible();
   }));
+  {
+    QFile count(QString::fromStdString(kCheckupdatesCount.string()));
+    CHECK(count.open(QIODevice::ReadOnly));
+    CHECK(count.readAll().trimmed() == "2");
+  }
+  CHECK(update_table->rowCount() == 1);
+  CHECK(update_table->item(0, 1)->text() == QStringLiteral("gamma"));
+  CHECK(update_table->item(0, 2)->text() == QStringLiteral("3.0-1"));
+  CHECK(update_table->item(0, 3)->text() == QStringLiteral("3.1-1"));
   auto* update_min =
       dash->findChild<QPushButton*>(QStringLiteral("updateMinimize"));
   CHECK(update_min != nullptr);
@@ -1408,10 +1475,149 @@ exit 0
   CHECK(update_dialog->isMinimized() || !update_dialog->isVisible());
   update_btn->click();
   CHECK(update_dialog->isVisible());
-  CHECK(update_btn->text() == QStringLiteral("2 UPDATES AVAILABLE"));
+  CHECK(update_btn->text() == QStringLiteral("1 UPDATES AVAILABLE"));
   update_hide->click();
   QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+  // A failed upgrade must surface diagnostics, clear stale rows, and let a
+  // fresh check recover instead of staying stuck in the failed state.
+  CHECK(write_stub("pacman",
+                   "#!/bin/sh\n"
+                   "/bin/sleep 0.2\n"
+                   "printf 'error: failed to commit transaction\\n' >&2\n"
+                   "exit 1\n"));
+  update_btn->click();
+  CHECK(update_dialog->isVisible());
+  CHECK(update_selected->text() == QStringLiteral("UPGRADE SYSTEM"));
+  update_selected->click();
+  CHECK(WaitFor(
+      [&] { return update_btn->text() == QStringLiteral("UPDATE FAILED"); }));
+  CHECK(update_status->text() ==
+        QStringLiteral("Update failed: error: failed to commit transaction"));
+  CHECK(update_table->rowCount() == 0);
+  CHECK(update_log->toPlainText().contains(
+      QStringLiteral("error: failed to commit transaction")));
+  CHECK(write_stub("pacman", kPacmanStub));
+  update_btn->click();
+  CHECK(WaitFor([&] {
+    return update_btn->text() == QStringLiteral("1 UPDATES AVAILABLE");
+  }));
+  CHECK(update_table->rowCount() == 1);
+  CHECK(update_table->item(0, 1)->text() == QStringLiteral("gamma"));
+  update_hide->click();
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+  // checkupdates failure must surface diagnostics, not a false up-to-date.
+  CHECK(write_stub("checkupdates",
+                   "#!/bin/sh\n"
+                   "printf '==> ERROR: Cannot fetch updates\\n' >&2\n"
+                   "exit 1\n"));
+  {
+    tauriel::AppsPage error_page;
+    error_page.show();
+    QCoreApplication::processEvents();
+    auto* error_btn =
+        error_page.findChild<QPushButton*>(QStringLiteral("updateAvailable"));
+    CHECK(error_btn != nullptr);
+    error_btn->click();
+    CHECK(WaitFor([&] {
+      return error_btn->text() == QStringLiteral("UPDATE CHECK FAILED");
+    }));
+    auto* error_status =
+        error_page.findChild<QLabel*>(QStringLiteral("updateStatus"));
+    CHECK(error_status != nullptr);
+    CHECK(error_status->text().contains(QStringLiteral("Update check failed")));
+    CHECK(
+        error_status->text().contains(QStringLiteral("Cannot fetch updates")));
+    auto* error_table =
+        error_page.findChild<QTableWidget*>(QStringLiteral("updateTable"));
+    CHECK(error_table != nullptr);
+    CHECK(error_table->rowCount() == 0);
+    auto* error_log =
+        error_page.findChild<QPlainTextEdit*>(QStringLiteral("updateLog"));
+    CHECK(error_log != nullptr);
+    CHECK(error_log->toPlainText().contains(
+        QStringLiteral("Cannot fetch updates")));
+  }
+
+  // A successful check exit with no parseable rows is also a failure.
+  CHECK(write_stub("checkupdates",
+                   "#!/bin/sh\n"
+                   "printf 'unexpected output without package rows\\n'\n"
+                   "exit 0\n"));
+  {
+    tauriel::AppsPage bad_output_page;
+    bad_output_page.show();
+    QCoreApplication::processEvents();
+    auto* bad_output_btn = bad_output_page.findChild<QPushButton*>(
+        QStringLiteral("updateAvailable"));
+    CHECK(bad_output_btn != nullptr);
+    bad_output_btn->click();
+    CHECK(WaitFor([&] {
+      return bad_output_btn->text() == QStringLiteral("UPDATE CHECK FAILED");
+    }));
+    auto* bad_output_status =
+        bad_output_page.findChild<QLabel*>(QStringLiteral("updateStatus"));
+    CHECK(bad_output_status != nullptr);
+    CHECK(bad_output_status->text().contains(
+        QStringLiteral("Update check failed")));
+    CHECK(bad_output_status->text().contains(
+        QStringLiteral("unexpected output")));
+    auto* bad_output_table =
+        bad_output_page.findChild<QTableWidget*>(QStringLiteral("updateTable"));
+    CHECK(bad_output_table != nullptr);
+    CHECK(bad_output_table->rowCount() == 0);
+  }
+
+  // checkupdates exit 2 is a genuine up-to-date result.
+  CHECK(write_stub("checkupdates", "#!/bin/sh\nexit 2\n"));
+  {
+    tauriel::AppsPage up_to_date_page;
+    up_to_date_page.show();
+    QCoreApplication::processEvents();
+    auto* up_to_date_btn = up_to_date_page.findChild<QPushButton*>(
+        QStringLiteral("updateAvailable"));
+    CHECK(up_to_date_btn != nullptr);
+    up_to_date_btn->click();
+    CHECK(WaitFor([&] {
+      return up_to_date_btn->text() == QStringLiteral("UP TO DATE");
+    }));
+    auto* up_to_date_status =
+        up_to_date_page.findChild<QLabel*>(QStringLiteral("updateStatus"));
+    CHECK(up_to_date_status != nullptr);
+    CHECK(up_to_date_status->text() == QStringLiteral("System is up to date"));
+  }
+
+  // A missing checkupdates binary is a visible failed check.
+  std::filesystem::remove(kStubBin / "checkupdates", ec);
+  CHECK(!ec);
+  {
+    tauriel::AppsPage missing_binary_page;
+    missing_binary_page.show();
+    QCoreApplication::processEvents();
+    auto* missing_binary_btn = missing_binary_page.findChild<QPushButton*>(
+        QStringLiteral("updateAvailable"));
+    CHECK(missing_binary_btn != nullptr);
+    missing_binary_btn->click();
+    CHECK(WaitFor([&] {
+      return missing_binary_btn->text() ==
+             QStringLiteral("UPDATE CHECK FAILED");
+    }));
+    auto* missing_binary_status =
+        missing_binary_page.findChild<QLabel*>(QStringLiteral("updateStatus"));
+    CHECK(missing_binary_status != nullptr);
+    CHECK(missing_binary_status->text().contains(
+        QStringLiteral("Update check failed")));
+    CHECK(
+        missing_binary_status->text().contains(QStringLiteral("checkupdates")));
+  }
+
   CHECK(setenv("PATH", kOldPath.c_str(), 1) == 0);
+  if (kHadOsRelease) {
+    CHECK(setenv("TAURIEL_OS_RELEASE_PATH", kOldOsRelease.c_str(), 1) == 0);
+  } else {
+    CHECK(unsetenv("TAURIEL_OS_RELEASE_PATH") == 0);
+  }
 
   // Storage section: nav entry between Apps and Settings, first section
   // = all mounted filesystems (kernel mount table, distro-agnostic).
