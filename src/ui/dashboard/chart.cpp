@@ -11,6 +11,17 @@
 
 namespace tauriel {
 
+QString FormatChartNumber(double value) {
+  const double kAbs = std::abs(value);
+  int decimals = 1;
+  double threshold = 0.1;
+  while (decimals < 6 && kAbs > 0.0 && kAbs < threshold) {
+    ++decimals;
+    threshold *= 0.1;
+  }
+  return QString::number(value, 'f', decimals);
+}
+
 namespace {
 
 QColor Ramp(double value) {
@@ -62,7 +73,9 @@ void AreaChart::SetBadgeSuffix(const QString& suffix) {
 
 QString AreaChart::BadgeText() const {
   const double kCurrent = values_.empty() ? 0.0 : values_.back();
-  return QStringLiteral("%1%2").arg(kCurrent, 0, 'f', 1).arg(badge_suffix_);
+  return QStringLiteral("%1%2")
+      .arg(FormatChartNumber(kCurrent))
+      .arg(badge_suffix_);
 }
 
 void AreaChart::SetSeries(std::vector<double> values) {

@@ -625,6 +625,11 @@ int main(int argc, char** argv) {
   accessor_chart.SetSeries({1.0, 2.5});
   accessor_chart.SetBadgeSuffix(QStringLiteral(" MB/s"));
   CHECK(accessor_chart.BadgeText() == QStringLiteral("2.5 MB/s"));
+  accessor_chart.SetSeries({0.002});
+  CHECK(accessor_chart.BadgeText() == QStringLiteral("0.002 MB/s"));
+  CHECK(tauriel::FormatChartNumber(0.0) == QStringLiteral("0.0"));
+  CHECK(tauriel::FormatChartNumber(0.04) == QStringLiteral("0.04"));
+  CHECK(tauriel::FormatChartNumber(2.5) == QStringLiteral("2.5"));
   tauriel::HeatmapGrid heat;
   CHECK(heat.sizeHint() == QSize(200, 14));
   heat.SetCellSize(10, 2);

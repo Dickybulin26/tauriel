@@ -369,7 +369,7 @@ TEST(GetNetStaticInfo, FixtureWirelessUnreadableSysfsFallsBackToIw) {
   EXPECT_EQ(info.type, "Wi-Fi");
   EXPECT_EQ(info.operstate, "up");
   EXPECT_EQ(info.speed, "117/26");
-  EXPECT_TRUE(info.duplex.empty());
+  EXPECT_EQ(info.duplex, "full");
   EXPECT_EQ(g_iw_probe_calls, 1);
 }
 
