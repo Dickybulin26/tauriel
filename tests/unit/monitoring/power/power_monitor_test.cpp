@@ -396,6 +396,37 @@ TEST(PowerFixture, BatteryWithOnlyTypeIsReportedWithoutFakeMetrics) {
   EXPECT_EQ(kSnapshot.battery_status, PowerStatus::kUnknown);
 }
 
+TEST(PowerFixture, FullBatteryWithoutPowerFilesKeepsMissingSentinels) {
+  PowerSupplyFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+
+  fx.AddEntry("BAT0");
+  fx.Write("BAT0", "type", "Battery\n");
+  fx.Write("BAT0", "present", "1\n");
+  fx.Write("BAT0", "capacity", "100\n");
+  fx.Write("BAT0", "status", "Full\n");
+  fx.Write("BAT0", "voltage_now", "16227000\n");
+  fx.Write("BAT0", "energy_now", "70070000\n");
+  fx.Write("BAT0", "energy_full", "70070000\n");
+  // Host-like: power_now exists but reads as empty; current_now is absent.
+  fx.Write("BAT0", "power_now", "\n");
+
+  const PowerSnapshot kSnapshot = PowerMonitor::GetPowerInfoFrom(fx.root);
+  ASSERT_TRUE(kSnapshot.battery_available);
+  ASSERT_EQ(kSnapshot.batteries.size(), 1U);
+  const BatteryInfo& kBattery = kSnapshot.batteries[0];
+  EXPECT_EQ(kBattery.status, PowerStatus::kFull);
+  EXPECT_DOUBLE_EQ(kBattery.capacity_percent, 100.0);
+  EXPECT_NEAR(kBattery.voltage_v, 16.227, 1e-9);
+  EXPECT_NEAR(kBattery.energy_now_wh, 70.07, 1e-9);
+  EXPECT_DOUBLE_EQ(kBattery.power_w, -1.0);
+  EXPECT_DOUBLE_EQ(kBattery.current_a, -1.0);
+  EXPECT_DOUBLE_EQ(kBattery.time_remaining_hours, -1.0);
+  EXPECT_DOUBLE_EQ(kSnapshot.battery_power_w, -1.0);
+  EXPECT_DOUBLE_EQ(kSnapshot.battery_current_a, -1.0);
+  EXPECT_DOUBLE_EQ(kSnapshot.battery_time_remaining_hours, -1.0);
+}
+
 TEST(PowerFixture, MalformedBatteryDoesNotInvalidateValidBattery) {
   PowerSupplyFixture fx;
   ASSERT_FALSE(fx.root.empty());
@@ -566,6 +597,48 @@ TEST(PowerFixture, DcInputUsbScopeSystemIsAccepted) {
   EXPECT_DOUBLE_EQ(kSnapshot.dc_input.voltage_v, 5.0);
   EXPECT_DOUBLE_EQ(kSnapshot.dc_input.current_a, 1.0);
   EXPECT_DOUBLE_EQ(kSnapshot.dc_input.power_w, 5.0);
+}
+
+TEST(PowerFixture, DcInputOfflineUsbSourceMetricsIgnoredAndMainsPreferred) {
+  PowerSupplyFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+  fx.AddEntry("ADP1");
+  fx.Write("ADP1", "type", "Mains\n");
+  fx.Write("ADP1", "online", "0\n");
+
+  fx.AddEntry("ucsi-source-psy-USBC000:001");
+  fx.Write("ucsi-source-psy-USBC000:001", "type", "USB\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "scope", "System\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "online", "0\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "status", "Discharging\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "voltage_now", "0\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "current_now", "3000000\n");
+
+  const PowerSnapshot kSnapshot = PowerMonitor::GetPowerInfoFrom(fx.root);
+  EXPECT_TRUE(kSnapshot.dc_input.available);
+  EXPECT_FALSE(kSnapshot.dc_input.online);
+  EXPECT_EQ(kSnapshot.dc_input.name, "ADP1");
+  EXPECT_DOUBLE_EQ(kSnapshot.dc_input.voltage_v, -1.0);
+  EXPECT_DOUBLE_EQ(kSnapshot.dc_input.current_a, -1.0);
+  EXPECT_DOUBLE_EQ(kSnapshot.dc_input.power_w, -1.0);
+}
+
+TEST(PowerFixture, DcInputOfflineUsbSourceMetricsIgnored) {
+  PowerSupplyFixture fx;
+  ASSERT_FALSE(fx.root.empty());
+  fx.AddEntry("ucsi-source-psy-USBC000:001");
+  fx.Write("ucsi-source-psy-USBC000:001", "type", "USB\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "scope", "System\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "online", "0\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "voltage_now", "0\n");
+  fx.Write("ucsi-source-psy-USBC000:001", "current_now", "3000000\n");
+
+  const PowerSnapshot kSnapshot = PowerMonitor::GetPowerInfoFrom(fx.root);
+  EXPECT_TRUE(kSnapshot.dc_input.available);
+  EXPECT_FALSE(kSnapshot.dc_input.online);
+  EXPECT_DOUBLE_EQ(kSnapshot.dc_input.voltage_v, -1.0);
+  EXPECT_DOUBLE_EQ(kSnapshot.dc_input.current_a, -1.0);
+  EXPECT_DOUBLE_EQ(kSnapshot.dc_input.power_w, -1.0);
 }
 
 TEST(PowerFixture, DcInputMalformedAndOutOfRangeFilesYieldSentinels) {

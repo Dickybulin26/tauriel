@@ -149,6 +149,45 @@ bool WritePowerAcFixture(const std::filesystem::path& root) {
          WriteTextFile(kDir / "power_now", "65000000\n");
 }
 
+bool WritePowerHostLikeFixture(const std::filesystem::path& root) {
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  if (ec) {
+    return false;
+  }
+  const std::filesystem::path kBatteryDir = root / "BAT0";
+  const std::filesystem::path kDcDir = root / "ADP1";
+  std::filesystem::create_directories(kBatteryDir, ec);
+  if (ec) {
+    return false;
+  }
+  std::filesystem::create_directories(kDcDir, ec);
+  if (ec) {
+    return false;
+  }
+  // Host-like HP battery: Full with voltage/energy only, no power_now or
+  // current_now. ADP1 carries only online=1, so its metrics stay unavailable
+  // and missing battery fields are omitted rather than fabricated as zero.
+  return WriteTextFile(kBatteryDir / "type", "Battery\n") &&
+         WriteTextFile(kBatteryDir / "present", "1\n") &&
+         WriteTextFile(kBatteryDir / "capacity", "100\n") &&
+         WriteTextFile(kBatteryDir / "status", "Full\n") &&
+         WriteTextFile(kBatteryDir / "voltage_now", "16227000\n") &&
+         WriteTextFile(kBatteryDir / "energy_now", "70070000\n") &&
+         WriteTextFile(kBatteryDir / "energy_full", "70070000\n") &&
+         WriteTextFile(kDcDir / "type", "Mains\n") &&
+         WriteTextFile(kDcDir / "online", "1\n");
+}
+
+bool RestorePowerFixtures(const std::filesystem::path& root) {
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  if (ec) {
+    return false;
+  }
+  return WritePowerBatteryFixture(root) && WritePowerAcFixture(root);
+}
+
 QWidget* FindCardByTitle(QWidget* root, const QString& title) {
   if (root == nullptr) {
     return nullptr;
@@ -636,6 +675,80 @@ int main(int argc, char** argv) {
     CHECK(power_battery_state->text() == QStringLiteral("Charging"));
     CHECK(power_battery_metrics->text() ==
           QStringLiteral("10.0 W · 15.80 V · 0.78 A"));
+    CHECK(power_battery_energy->text() == QStringLiteral("20.0 Wh · 3h 0m"));
+    CHECK(power_dc_state->text() == QStringLiteral("Online"));
+    CHECK(power_dc_metrics->text() ==
+          QStringLiteral("20.00 V · 3.25 A · 65.0 W"));
+
+    // Host-like fixture: a Full battery without power_now/current_now shows
+    // only measured voltage and energy (no fabricated 0 W/0 A/time), while a
+    // Mains entry with only online=1 keeps unavailable metrics as n/a.
+    CHECK(WritePowerHostLikeFixture(kPowerSupplyRoot));
+    QMetaObject::invokeMethod(power_timer, "timeout", Qt::DirectConnection);
+    QApplication::processEvents();
+    dashboard_page->layout()->activate();
+    QApplication::processEvents();
+    CHECK(power_battery_value->text() == QStringLiteral("100%"));
+    CHECK(power_battery_state->text() == QStringLiteral("Full"));
+    CHECK(power_battery_metrics->text() == QStringLiteral("16.23 V"));
+    CHECK(power_battery_energy->text() == QStringLiteral("70.1 Wh"));
+    CHECK(power_dc_state->text() == QStringLiteral("Online"));
+    CHECK(power_dc_metrics->text() == QStringLiteral("n/a"));
+    const std::array<QLabel*, 8> kHostLikePowerLabels = {
+        battery_title,         dc_title,
+        power_battery_value,   power_battery_state,
+        power_battery_metrics, power_battery_energy,
+        power_dc_state,        power_dc_metrics,
+    };
+    const auto kCheckHostLikePowerLabels = [&](bool compact) {
+      const QRect kCardRect(power_card->mapTo(dashboard_page, QPoint(0, 0)),
+                            power_card->size());
+      for (QLabel* label : kHostLikePowerLabels) {
+        const bool kShouldShow = !compact || label != power_battery_energy;
+        if (label->isVisible() != kShouldShow) {
+          return false;
+        }
+        if (!kShouldShow) {
+          continue;
+        }
+        if (!LabelFits(label)) {
+          return false;
+        }
+        const QRect kLabelRect(label->mapTo(dashboard_page, QPoint(0, 0)),
+                               label->size());
+        if (!kCardRect.contains(kLabelRect)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    CHECK(kCheckHostLikePowerLabels(/*compact=*/false));
+    dash->resize(900, 720);
+    QApplication::processEvents();
+    QApplication::processEvents();
+    dashboard_page->layout()->activate();
+    QApplication::processEvents();
+    CHECK(kCheckHostLikePowerLabels(/*compact=*/true));
+    CHECK(!power_battery_energy->isVisible());
+    dash->resize(1180, 864);
+    QApplication::processEvents();
+    QApplication::processEvents();
+    dashboard_page->layout()->activate();
+    QApplication::processEvents();
+    CHECK(power_battery_energy->isVisible());
+
+    // Restore the original explicit-power fixture so subsequent compact,
+    // full-size, layout, and formatter checks stay deterministic.
+    CHECK(RestorePowerFixtures(kPowerSupplyRoot));
+    QMetaObject::invokeMethod(power_timer, "timeout", Qt::DirectConnection);
+    QApplication::processEvents();
+    dashboard_page->layout()->activate();
+    QApplication::processEvents();
+    CHECK(power_battery_value->text() == QStringLiteral("82%"));
+    CHECK(power_battery_state->text() == QStringLiteral("Charging"));
+    CHECK(power_battery_metrics->text() ==
+          QStringLiteral("10.0 W · 15.80 V · 0.78 A"));
+    CHECK(power_battery_energy->isVisible());
     CHECK(power_battery_energy->text() == QStringLiteral("20.0 Wh · 3h 0m"));
     CHECK(power_dc_state->text() == QStringLiteral("Online"));
     CHECK(power_dc_metrics->text() ==

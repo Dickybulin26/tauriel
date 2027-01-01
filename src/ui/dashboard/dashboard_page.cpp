@@ -6,10 +6,12 @@
 #include <QHeaderView>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QStringList>
 #include <QTableWidget>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <deque>
 #include <map>
 #include <vector>
@@ -142,6 +144,24 @@ QString FormatNetBytes(std::uint64_t bytes) {
 
 QString FormatNetRate(double mb_s) {
   return FormatChartNumber(mb_s) + QStringLiteral(" MB/s");
+}
+
+using MetricFormatter = std::string (*)(double);
+
+[[nodiscard]] bool HasMetric(double value) {
+  return std::isfinite(value) && value >= 0.0;
+}
+
+void AppendMetric(QStringList* parts, double value, MetricFormatter format) {
+  if (!HasMetric(value)) {
+    return;
+  }
+  parts->append(QString::fromStdString(format(value)));
+}
+
+[[nodiscard]] QString JoinMetrics(const QStringList& parts) {
+  return parts.isEmpty() ? QStringLiteral("n/a")
+                         : parts.join(QStringLiteral(" · "));
 }
 
 const NetInterfaceInfo* FindNetInterface(
@@ -918,34 +938,35 @@ void DashboardPage::RefreshPower() {
             ? QStringLiteral("n/a")
             : QStringLiteral("%1%").arg(kPower.battery_percent, 0, 'f', 0));
     power_battery_state_->setText(kStatusLabel(kPower.battery_status));
-    power_battery_metrics_->setText(
-        QString::fromStdString(
-            PowerMonitor::FormatWatts(kPower.battery_power_w)) +
-        QStringLiteral(" · ") +
-        QString::fromStdString(
-            PowerMonitor::FormatVolts(kPower.battery_voltage_v)) +
-        QStringLiteral(" · ") +
-        QString::fromStdString(
-            PowerMonitor::FormatAmps(kPower.battery_current_a)));
-    power_battery_energy_->setText(
-        QString::fromStdString(
-            PowerMonitor::FormatWattHours(kPower.battery_energy_now_wh)) +
-        QStringLiteral(" · ") +
-        QString::fromStdString(PowerMonitor::FormatRemainingHours(
-            kPower.battery_time_remaining_hours)));
+
+    QStringList battery_metrics;
+    AppendMetric(&battery_metrics, kPower.battery_power_w,
+                 PowerMonitor::FormatWatts);
+    AppendMetric(&battery_metrics, kPower.battery_voltage_v,
+                 PowerMonitor::FormatVolts);
+    AppendMetric(&battery_metrics, kPower.battery_current_a,
+                 PowerMonitor::FormatAmps);
+    power_battery_metrics_->setText(JoinMetrics(battery_metrics));
+
+    QStringList battery_energy;
+    AppendMetric(&battery_energy, kPower.battery_energy_now_wh,
+                 PowerMonitor::FormatWattHours);
+    AppendMetric(&battery_energy, kPower.battery_time_remaining_hours,
+                 PowerMonitor::FormatRemainingHours);
+    power_battery_energy_->setText(JoinMetrics(battery_energy));
   }
 
   if (kPower.dc_input.available) {
     power_dc_state_->setText(kPower.dc_input.online ? tr("Online")
                                                     : tr("Offline"));
-    power_dc_metrics_->setText(QString::fromStdString(PowerMonitor::FormatVolts(
-                                   kPower.dc_input.voltage_v)) +
-                               QStringLiteral(" · ") +
-                               QString::fromStdString(PowerMonitor::FormatAmps(
-                                   kPower.dc_input.current_a)) +
-                               QStringLiteral(" · ") +
-                               QString::fromStdString(PowerMonitor::FormatWatts(
-                                   kPower.dc_input.power_w)));
+    QStringList dc_metrics;
+    AppendMetric(&dc_metrics, kPower.dc_input.voltage_v,
+                 PowerMonitor::FormatVolts);
+    AppendMetric(&dc_metrics, kPower.dc_input.current_a,
+                 PowerMonitor::FormatAmps);
+    AppendMetric(&dc_metrics, kPower.dc_input.power_w,
+                 PowerMonitor::FormatWatts);
+    power_dc_metrics_->setText(JoinMetrics(dc_metrics));
   } else {
     power_dc_state_->setText(tr("No DC input detected"));
     power_dc_metrics_->setText(QStringLiteral("n/a"));

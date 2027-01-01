@@ -234,6 +234,7 @@ struct DcSelection {
   bool has_candidate = false;
   bool selected_online = false;
   bool selected_has_metrics = false;
+  bool selected_is_usb = false;
   DcInputInfo info;
 
   void Consider(const std::string& entry_path, const std::string& name,
@@ -252,14 +253,22 @@ struct DcSelection {
     if (kIsOnline) {
       info.online = true;
     }
-    const double kVoltageV = ParseScaledValue(
+    double voltage_v = ParseScaledValue(
         ReadTextFile(JoinPath(entry_path, "voltage_now")), kMicroScale);
-    const double kCurrentA = ParseScaledValue(
+    double current_a = ParseScaledValue(
         ReadTextFile(JoinPath(entry_path, "current_now")), kMicroScale);
-    const double kPowerW = ParseScaledValue(
+    double power_w = ParseScaledValue(
         ReadTextFile(JoinPath(entry_path, "power_now")), kMicroScale);
+    if (is_usb && !kIsOnline) {
+      // Offline USB supplies often keep stale source-role values (for example
+      // UCSI current capability with 0 V). Do not report those as measured DC
+      // input metrics.
+      voltage_v = -1.0;
+      current_a = -1.0;
+      power_w = -1.0;
+    }
     const bool kHasMetrics =
-        kVoltageV >= 0.0 || kCurrentA >= 0.0 || kPowerW >= 0.0;
+        voltage_v >= 0.0 || current_a >= 0.0 || power_w >= 0.0;
 
     bool prefer = false;
     if (!has_candidate) {
@@ -268,6 +277,8 @@ struct DcSelection {
       prefer = kIsOnline;
     } else if (kHasMetrics != selected_has_metrics) {
       prefer = kHasMetrics;
+    } else if (is_usb != selected_is_usb) {
+      prefer = !is_usb;
     }
     if (!prefer) {
       return;
@@ -275,9 +286,10 @@ struct DcSelection {
     has_candidate = true;
     selected_online = kIsOnline;
     selected_has_metrics = kHasMetrics;
-    info.voltage_v = kVoltageV;
-    info.current_a = kCurrentA;
-    info.power_w = kPowerW;
+    selected_is_usb = is_usb;
+    info.voltage_v = voltage_v;
+    info.current_a = current_a;
+    info.power_w = power_w;
     info.name = name;
   }
 };
