@@ -9,6 +9,8 @@ namespace {
 using tauriel::DistroInfo;
 using tauriel::PackageDetail;
 using tauriel::PackageManager;
+using tauriel::UpdateCheckOutcome;
+using tauriel_test::EnvVarGuard;
 using tauriel_test::MakeTempRoot;
 using tauriel_test::PathEnvGuard;
 using tauriel_test::WriteTextFile;
@@ -72,6 +74,35 @@ TEST(ParseOsRelease, GarbageYieldsEmpty) {
   EXPECT_TRUE(kNoise.id_like.empty());
 }
 
+TEST(Distro, OsReleaseOverride) {
+  const std::string kRoot = MakeTempRoot();
+  ASSERT_FALSE(kRoot.empty());
+  const std::string kPath = kRoot + "/os-release";
+  EnvVarGuard os_guard("TAURIEL_OS_RELEASE_PATH", kPath);
+
+  WriteTextFile(kPath, "ID=cachyos\nID_LIKE=arch\nPRETTY_NAME=\"CachyOS\"\n");
+  DistroInfo distro = PackageManager::GetDistro();
+  EXPECT_EQ(distro.id, "cachyos");
+  EXPECT_EQ(distro.id_like, "arch");
+  EXPECT_EQ(distro.pretty_name, "CachyOS");
+  EXPECT_EQ(distro.package_tool, "pacman");
+  EXPECT_EQ(PackageManager::GetUpdateTool(), "pacman");
+
+  WriteTextFile(kPath, "ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME=\"Ubuntu\"\n");
+  distro = PackageManager::GetDistro();
+  EXPECT_EQ(distro.id, "ubuntu");
+  EXPECT_EQ(distro.package_tool, "dpkg");
+  EXPECT_EQ(PackageManager::GetUpdateTool(), "apt");
+
+  EnvVarGuard missing_guard("TAURIEL_OS_RELEASE_PATH",
+                            kRoot + "/does-not-exist");
+  distro = PackageManager::GetDistro();
+  EXPECT_TRUE(distro.id.empty());
+  EXPECT_TRUE(distro.pretty_name.empty());
+  EXPECT_TRUE(distro.package_tool.empty());
+  EXPECT_TRUE(PackageManager::GetUpdateTool().empty());
+}
+
 TEST(Distro, DetectsToolAndPackages) {
   const DistroInfo kDistro = PackageManager::GetDistro();
   EXPECT_FALSE(kDistro.package_tool.empty());  // running on a known distro
@@ -132,8 +163,8 @@ TEST(UpdateCheckCommand, Mapping) {
   auto check = [](std::string_view tool) {
     return PackageManager::UpdateCheckCommand(tool);
   };
-  EXPECT_EQ(check("pacman").program, "pacman");
-  EXPECT_EQ(check("pacman").args, (std::vector<std::string>{"-Qu"}));
+  EXPECT_EQ(check("pacman").program, "checkupdates");
+  EXPECT_TRUE(check("pacman").args.empty());
   EXPECT_EQ(check("apt").program, "apt");
   EXPECT_EQ(check("apt").args,
             (std::vector<std::string>{"list", "--upgradable"}));
@@ -151,33 +182,49 @@ TEST(UpdateCheckCommand, Mapping) {
   EXPECT_TRUE(check("emerge").program.empty());
 }
 
-TEST(UpdateCheckSucceeded, ToolExitCodes) {
-  EXPECT_TRUE(PackageManager::UpdateCheckSucceeded("pacman", 0, true));
-  EXPECT_TRUE(PackageManager::UpdateCheckSucceeded("pacman", 1, true));
-  EXPECT_FALSE(PackageManager::UpdateCheckSucceeded("pacman", 2, true));
-  EXPECT_FALSE(PackageManager::UpdateCheckSucceeded("pacman", 0, false));
-  EXPECT_TRUE(PackageManager::UpdateCheckSucceeded("apt", 0, true));
-  EXPECT_FALSE(PackageManager::UpdateCheckSucceeded("apt", 1, true));
-  EXPECT_TRUE(PackageManager::UpdateCheckSucceeded("dnf", 0, true));
-  EXPECT_TRUE(PackageManager::UpdateCheckSucceeded("dnf", 100, true));
-  EXPECT_FALSE(PackageManager::UpdateCheckSucceeded("dnf", 1, true));
-  EXPECT_TRUE(PackageManager::UpdateCheckSucceeded("zypper", 0, true));
-  EXPECT_TRUE(PackageManager::UpdateCheckSucceeded("apk", 0, true));
-  EXPECT_FALSE(PackageManager::UpdateCheckSucceeded("", 0, true));
+TEST(ClassifyUpdateCheck, ExitCodes) {
+  using enum UpdateCheckOutcome;
+  // checkupdates: 0 = updates, 2 = up to date, 1 = sync failure.
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("pacman", 0, true),
+            kUpdatesAvailable);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("pacman", 2, true), kNoUpdates);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("pacman", 1, true), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("pacman", 3, true), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("pacman", 0, false), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("pacman", 2, false), kFailed);
+  // dnf check-update: 100 = updates, 0 = up to date, 1 = error.
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("dnf", 100, true),
+            kUpdatesAvailable);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("dnf", 0, true), kNoUpdates);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("dnf", 1, true), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("dnf", 100, false), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("apt", 0, true), kSucceeded);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("apt", 1, true), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("zypper", 0, true), kSucceeded);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("apk", 0, true), kSucceeded);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("apt", 0, false), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("", 0, true), kFailed);
+  EXPECT_EQ(PackageManager::ClassifyUpdateCheck("emerge", 0, true), kFailed);
 }
 
 TEST(ParseUpdates, Pacman) {
   const std::vector<tauriel::PackageUpdate> kUpdates =
-      PackageManager::ParseUpdates(
-          "pacman",
-          "linux 6.6.1-1 -> 6.6.2-1\nbash 5.2-1 -> 5.2-2\ngarbage line\n");
-  ASSERT_EQ(kUpdates.size(), 2U);
+      PackageManager::ParseUpdates("pacman",
+                                   "linux 6.6.1-1 -> 6.6.2-1\n"
+                                   "bash 5.2-1 -> 5.2-2\n"
+                                   "zlib 1.3-1 -> 1.3-2 [ignored]\n"
+                                   "garbage line\n");
+  ASSERT_EQ(kUpdates.size(), 3U);
   EXPECT_EQ(kUpdates[0].name, "linux");
   EXPECT_EQ(kUpdates[0].installed_version, "6.6.1-1");
   EXPECT_EQ(kUpdates[0].available_version, "6.6.2-1");
   EXPECT_EQ(kUpdates[1].name, "bash");
   EXPECT_EQ(kUpdates[1].installed_version, "5.2-1");
   EXPECT_EQ(kUpdates[1].available_version, "5.2-2");
+  EXPECT_EQ(kUpdates[2].name, "zlib");
+  EXPECT_EQ(kUpdates[2].installed_version, "1.3-1");
+  EXPECT_EQ(kUpdates[2].available_version, "1.3-2");
+  EXPECT_TRUE(PackageManager::ParseUpdates("pacman", "").empty());
 }
 
 TEST(ParseUpdates, Apt) {
@@ -271,8 +318,8 @@ TEST(UpdatePackagesCommand, MappingAndPrivilegePrefix) {
     }
   };
   const std::vector<std::string> kNames{"alpha", "beta"};
-  expect_cmd("pacman", kNames, "pacman",
-             {"-S", "--noconfirm", "alpha", "beta"});
+  // Pacman upgrades are full-system transactions, never partial upgrades.
+  expect_cmd("pacman", kNames, "pacman", {"-Syu", "--noconfirm"});
   expect_cmd("apt", kNames, "apt-get",
              {"install", "--only-upgrade", "-y", "alpha", "beta"});
   expect_cmd("dnf", kNames, "dnf", {"upgrade", "-y", "alpha", "beta"});
@@ -299,10 +346,10 @@ TEST(UpdatePackagesCommand, RejectsBadNamesAndUnsupportedTool) {
 TEST(CommandLine, JoinsProgramAndArguments) {
   const tauriel::PackageCommand kCmd{
       .program = "pkexec",
-      .args = {"pacman", "-S", "--noconfirm", "alpha"},
+      .args = {"pacman", "-Syu", "--noconfirm"},
   };
   EXPECT_EQ(PackageManager::CommandLine(kCmd),
-            "pkexec pacman -S --noconfirm alpha");
+            "pkexec pacman -Syu --noconfirm");
   EXPECT_EQ(PackageManager::CommandLine({}), "");
 }
 

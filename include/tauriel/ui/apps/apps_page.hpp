@@ -59,6 +59,13 @@ class AppsPage : public QWidget {
   void StartUpdateCheck(bool clear_log);
   void StartUpdate();
   void HandleUpdateFinished(int exit_code, bool normal_exit);
+  void HandleUpdateCheckFinished(int exit_code, bool normal_exit,
+                                 const QString& output);
+  void HandleUpdateUpgradeFinished(int exit_code, bool normal_exit,
+                                   const QString& output);
+  [[nodiscard]] QString FailureSuffix(const QString& output, int exit_code,
+                                      bool normal_exit) const;
+  void SetUpdateCheckFailed(const QString& suffix);
   void AppendUpdateOutput();
   void ShowUpdateDialog();
   void EnsureUpdateDialog();
@@ -88,8 +95,12 @@ class AppsPage : public QWidget {
   QString update_log_;
   QString update_process_output_;
   QString update_error_;
+  QString update_launch_detail_;
+  std::string update_command_line_;
   bool update_has_outcome_ = false;
   bool update_outcome_ok_ = false;
+  bool update_full_upgrade_ = false;
+  bool update_upgrade_failed_ = false;
   QProcess* update_process_ = nullptr;
   bool update_process_is_upgrade_ = false;
   bool update_process_active_ = false;

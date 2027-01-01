@@ -9,8 +9,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tauriel_test {
@@ -95,6 +97,39 @@ struct XdgEnvGuard {
 
   XdgEnvGuard(const XdgEnvGuard&) = delete;
   XdgEnvGuard& operator=(const XdgEnvGuard&) = delete;
+};
+
+struct EnvVarGuard {
+  EnvVarGuard(std::string name, std::optional<std::string> value)
+      : name_(std::move(name)) {
+    if (const char* old = std::getenv(name_.c_str()); old != nullptr) {
+      old_ = std::string(old);
+    }
+    Apply(value);
+  }
+
+  ~EnvVarGuard() {
+    if (old_.has_value()) {
+      setenv(name_.c_str(), old_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+
+  EnvVarGuard(const EnvVarGuard&) = delete;
+  EnvVarGuard& operator=(const EnvVarGuard&) = delete;
+
+ private:
+  void Apply(const std::optional<std::string>& value) {
+    if (value.has_value()) {
+      setenv(name_.c_str(), value->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+
+  std::string name_;
+  std::optional<std::string> old_;
 };
 
 // Same deal for PATH: the uninstall stub tests prepend their own bin dir

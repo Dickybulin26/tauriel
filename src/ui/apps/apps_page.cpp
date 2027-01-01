@@ -79,6 +79,18 @@ int RowSnapshotIndex(const QTableWidget* table, int row) {
   return item->data(Qt::UserRole).toInt();
 }
 
+QString LastOutputLine(const QString& text) {
+  const QStringList kLines =
+      text.trimmed().split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+  for (qsizetype i = kLines.size(); i > 0; --i) {
+    const QString kLine = kLines.at(i - 1).trimmed();
+    if (!kLine.isEmpty()) {
+      return kLine;
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 AppsPage::AppsPage(QWidget* parent) : QWidget(parent) { Build(); }
@@ -477,7 +489,8 @@ void AppsPage::UpdateUpdateButton() {
       text = tr("UPDATING…");
       break;
     case UpdateState::kFailed:
-      text = tr("UPDATE CHECK FAILED");
+      text = update_upgrade_failed_ ? tr("Update failed").toUpper()
+                                    : tr("UPDATE CHECK FAILED");
       break;
   }
   update_button_->setText(text);
@@ -505,9 +518,19 @@ void AppsPage::EnsureUpdateProcess() {
             if (error != QProcess::FailedToStart || !update_process_active_) {
               return;
             }
-            const QString kError = update_process_->errorString();
-            update_log_ += kError;
-            update_process_output_ += kError;
+            const QString kLabel = update_process_is_upgrade_
+                                       ? tr("Update failed")
+                                       : tr("Update check failed");
+            update_launch_detail_ =
+                QString::fromStdString(update_command_line_) +
+                QStringLiteral(" (") + update_process_->errorString() +
+                QStringLiteral(")");
+            const QString kLine = kLabel + QStringLiteral(": ") +
+                                  update_launch_detail_ + QLatin1Char('\n');
+            if (!update_log_.isEmpty() && !update_log_.endsWith('\n')) {
+              update_log_ += '\n';
+            }
+            update_log_ += kLine;
             HandleUpdateFinished(-1, false);
           });
 }
@@ -542,19 +565,24 @@ void AppsPage::StartUpdateCheck(bool clear_log) {
   if (clear_log) {
     update_log_.clear();
     update_has_outcome_ = false;
+    update_outcome_ok_ = false;
   }
   update_error_.clear();
+  update_launch_detail_.clear();
   update_process_output_.clear();
+  updates_.clear();
+  selected_updates_.clear();
+  update_full_upgrade_ = false;
+  update_upgrade_failed_ = false;
   update_state_ = UpdateState::kChecking;
   if (kCmd.program.empty()) {
-    updates_.clear();
-    selected_updates_.clear();
     update_error_ = tr("unsupported package manager").toUpper();
     update_state_ = UpdateState::kFailed;
     RefreshUpdateDialog();
     UpdateUpdateButton();
     return;
   }
+  update_command_line_ = PackageManager::CommandLine(kCmd);
   update_process_is_upgrade_ = false;
   update_process_active_ = true;
   update_process_->start(QString::fromStdString(kCmd.program),
@@ -569,7 +597,7 @@ void AppsPage::StartUpdate() {
   }
   std::vector<std::string> names;
   for (const tauriel::PackageUpdate& update : updates_) {
-    if (selected_updates_.contains(update.name)) {
+    if (update_full_upgrade_ || selected_updates_.contains(update.name)) {
       names.push_back(update.name);
     }
   }
@@ -586,11 +614,15 @@ void AppsPage::StartUpdate() {
     return;
   }
   EnsureUpdateProcess();
-  update_log_.clear();
   update_process_output_.clear();
   update_error_.clear();
+  update_launch_detail_.clear();
+  update_command_line_ = PackageManager::CommandLine(kCmd);
+  update_log_ =
+      QString::fromStdString(update_command_line_) + QLatin1Char('\n');
   update_has_outcome_ = false;
   update_outcome_ok_ = false;
+  update_upgrade_failed_ = false;
   update_process_is_upgrade_ = true;
   update_process_active_ = true;
   update_state_ = UpdateState::kUpdating;
@@ -602,33 +634,85 @@ void AppsPage::StartUpdate() {
 
 void AppsPage::HandleUpdateFinished(int exit_code, bool normal_exit) {
   update_process_active_ = false;
-  if (!update_process_is_upgrade_) {
-    const bool kOk = PackageManager::UpdateCheckSucceeded(
-        update_tool_, exit_code, normal_exit);
-    if (kOk) {
-      updates_ = PackageManager::ParseUpdates(
-          update_tool_, update_process_output_.toStdString());
-      selected_updates_.clear();
-      for (const tauriel::PackageUpdate& update : updates_) {
-        selected_updates_.insert(update.name);
-      }
-      update_state_ =
-          updates_.empty() ? UpdateState::kNoUpdates : UpdateState::kAvailable;
-    } else {
-      updates_.clear();
-      selected_updates_.clear();
-      update_state_ = UpdateState::kFailed;
-      update_error_ = tr("Update check failed");
-    }
+  const QString kOutput = update_process_output_;
+  update_process_output_.clear();
+  if (update_process_is_upgrade_) {
+    HandleUpdateUpgradeFinished(exit_code, normal_exit, kOutput);
+  } else {
+    HandleUpdateCheckFinished(exit_code, normal_exit, kOutput);
+  }
+}
+
+QString AppsPage::FailureSuffix(const QString& output, int exit_code,
+                                bool normal_exit) const {
+  if (!update_launch_detail_.isEmpty()) {
+    return QStringLiteral(": ") + update_launch_detail_;
+  }
+  const QString kDetail = LastOutputLine(output);
+  if (!kDetail.isEmpty()) {
+    return QStringLiteral(": ") + kDetail;
+  }
+  if (!normal_exit) {
+    return QStringLiteral(" (crashed)");
+  }
+  return QStringLiteral(" (exit %1)").arg(exit_code);
+}
+
+void AppsPage::SetUpdateCheckFailed(const QString& suffix) {
+  updates_.clear();
+  selected_updates_.clear();
+  update_full_upgrade_ = false;
+  update_error_ = tr("Update check failed") + suffix;
+  update_state_ = UpdateState::kFailed;
+  RefreshUpdateDialog();
+  UpdateUpdateButton();
+}
+
+void AppsPage::HandleUpdateCheckFinished(int exit_code, bool normal_exit,
+                                         const QString& output) {
+  const UpdateCheckOutcome kOutcome =
+      PackageManager::ClassifyUpdateCheck(update_tool_, exit_code, normal_exit);
+  if (kOutcome == UpdateCheckOutcome::kFailed) {
+    SetUpdateCheckFailed(FailureSuffix(output, exit_code, normal_exit));
+    return;
+  }
+  if (kOutcome == UpdateCheckOutcome::kNoUpdates) {
+    updates_.clear();
+    selected_updates_.clear();
+    update_full_upgrade_ = false;
+    update_state_ = UpdateState::kNoUpdates;
     RefreshUpdateDialog();
     UpdateUpdateButton();
     return;
   }
+  updates_ = PackageManager::ParseUpdates(update_tool_, output.toStdString());
+  if (updates_.empty() && kOutcome == UpdateCheckOutcome::kUpdatesAvailable) {
+    SetUpdateCheckFailed(FailureSuffix(output, exit_code, normal_exit));
+    return;
+  }
+  selected_updates_.clear();
+  for (const tauriel::PackageUpdate& update : updates_) {
+    selected_updates_.insert(update.name);
+  }
+  update_full_upgrade_ = update_tool_ == "pacman";
+  update_state_ =
+      updates_.empty() ? UpdateState::kNoUpdates : UpdateState::kAvailable;
+  RefreshUpdateDialog();
+  UpdateUpdateButton();
+}
+
+void AppsPage::HandleUpdateUpgradeFinished(int exit_code, bool normal_exit,
+                                           const QString& output) {
   const bool kOk = normal_exit && exit_code == 0;
   update_has_outcome_ = true;
   update_outcome_ok_ = kOk;
   if (!kOk) {
-    update_error_ = tr("Update failed");
+    update_error_ =
+        tr("Update failed") + FailureSuffix(output, exit_code, normal_exit);
+    update_upgrade_failed_ = true;
+    updates_.clear();
+    selected_updates_.clear();
+    update_full_upgrade_ = false;
   }
   PackageManager::InvalidateInstalledPackages();
   packages_ = PackageManager::GetInstalledPackages();
@@ -637,6 +721,7 @@ void AppsPage::HandleUpdateFinished(int exit_code, bool normal_exit) {
   }
   UpdatePackagesCard();
   if (kOk) {
+    update_upgrade_failed_ = false;
     StartUpdateCheck(false);
   } else {
     update_state_ = UpdateState::kFailed;
@@ -679,10 +764,12 @@ void AppsPage::RefreshUpdateSelectionControls() {
     update_select_all_->setChecked(!updates_.empty() &&
                                    selected_updates_.size() == updates_.size());
     update_select_all_->setEnabled(update_state_ == UpdateState::kAvailable &&
-                                   !updates_.empty());
+                                   !updates_.empty() && !update_full_upgrade_);
     update_filling_ = false;
   }
   if (update_selected_btn_ != nullptr) {
+    update_selected_btn_->setText(update_full_upgrade_ ? tr("UPGRADE SYSTEM")
+                                                       : tr("UPDATE SELECTED"));
     update_selected_btn_->setEnabled(update_state_ == UpdateState::kAvailable &&
                                      !selected_updates_.empty());
   }
@@ -693,6 +780,20 @@ void AppsPage::OnUpdateItemChanged(QTableWidgetItem* item) {
     return;
   }
   const std::string kName = item->data(Qt::UserRole).toString().toStdString();
+  if (update_state_ != UpdateState::kAvailable || update_process_active_ ||
+      update_full_upgrade_) {
+    update_filling_ = true;
+    item->setCheckState(update_full_upgrade_ ||
+                                selected_updates_.contains(kName)
+                            ? Qt::Checked
+                            : Qt::Unchecked);
+    update_filling_ = false;
+    if (update_full_upgrade_) {
+      selected_updates_.insert(kName);
+    }
+    RefreshUpdateSelectionControls();
+    return;
+  }
   if (item->checkState() == Qt::Checked) {
     selected_updates_.insert(kName);
   } else {
@@ -703,6 +804,11 @@ void AppsPage::OnUpdateItemChanged(QTableWidgetItem* item) {
 
 void AppsPage::OnUpdateSelectAllToggled(bool checked) {
   if (update_filling_ || update_table_ == nullptr) {
+    return;
+  }
+  if (update_state_ != UpdateState::kAvailable || update_process_active_ ||
+      update_full_upgrade_) {
+    RefreshUpdateSelectionControls();
     return;
   }
   update_filling_ = true;
@@ -749,9 +855,15 @@ void AppsPage::RefreshUpdateDialog() {
         break;
       case UpdateState::kAvailable:
         status = tr("%1 updates available").arg(updates_.size());
+        if (update_full_upgrade_) {
+          status += QStringLiteral(" · ") + tr("full system upgrade");
+        }
         break;
       case UpdateState::kUpdating:
-        status = tr("Updating %1 packages…").arg(selected_updates_.size());
+        status =
+            update_full_upgrade_
+                ? tr("Running full system upgrade…")
+                : tr("Updating %1 packages…").arg(selected_updates_.size());
         break;
       case UpdateState::kFailed:
         status = update_error_.isEmpty() ? tr("Update failed") : update_error_;
