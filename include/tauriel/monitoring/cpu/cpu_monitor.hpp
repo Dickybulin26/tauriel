@@ -73,7 +73,7 @@ class CpuMonitor {
   std::uint64_t rapl_max_energy_range_uj_ = 0;
   bool has_energy_baseline_ = false;
   std::uint64_t previous_energy_uj_ = 0;
-  std::chrono::steady_clock::time_point previous_energy_time_{};
+  std::chrono::steady_clock::time_point previous_energy_time_;
 };
 
 }  // namespace tauriel

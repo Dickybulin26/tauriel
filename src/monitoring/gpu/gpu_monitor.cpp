@@ -11,6 +11,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "tauriel/core/text_utils.hpp"
@@ -354,7 +355,8 @@ void FillHwmonSensors(GpuInfo& info, const std::string& device) {
       GpuMonitor::ParseGpuNumber(ReadSysfsLine(kBase + "/power1_average"));
   const double kPowerInputUw =
       GpuMonitor::ParseGpuNumber(ReadSysfsLine(kBase + "/power1_input"));
-  const double kPowerUw = kPowerAverageUw >= 0 ? kPowerAverageUw : kPowerInputUw;
+  const double kPowerUw =
+      kPowerAverageUw >= 0 ? kPowerAverageUw : kPowerInputUw;
   if (kPowerUw >= 0) {
     info.power_w = kPowerUw / 1000000.0;
   }
@@ -381,6 +383,83 @@ bool TryReadAmd(const std::string& drm_root, const std::string& card,
     info->driver = ReadDeviceDriver(kDevice);
   }
   return true;
+}
+
+struct CardScan {
+  bool has_nvidia = false;
+  std::vector<std::string> intel_cards;
+};
+
+CardScan ScanCards(const std::string& drm_root,
+                   const std::vector<std::string>& cards) {
+  CardScan scan;
+  for (const std::string& card : cards) {
+    std::string card_dir = drm_root;
+    card_dir += '/';
+    card_dir += card;
+    const std::string kDevice = card_dir + "/device";
+    const std::string kDriver = LowerStr(ReadDeviceDriver(kDevice));
+    const std::string kVendor = LowerStr(ReadDeviceVendor(kDevice));
+    if (kVendor == "0x10de" || kDriver == "nvidia") {
+      scan.has_nvidia = true;
+    }
+    if (kDriver == "i915" || kVendor == "0x8086") {
+      scan.intel_cards.push_back(card_dir);
+    }
+  }
+  return scan;
+}
+
+bool TryReadNvidia(bool has_nvidia, GpuMonitor::NvidiaProbe nvidia_probe,
+                   GpuInfo* info) {
+  if (!has_nvidia || nvidia_probe == nullptr) {
+    return false;
+  }
+  const GpuInfo kProbe = nvidia_probe();
+  if (!kProbe.available && kProbe.model.empty() && kProbe.driver.empty()) {
+    return false;
+  }
+  *info = kProbe;
+  info->driver = "nvidia";
+  info->gtt_percent = -1;
+  return true;
+}
+
+void FillIntelFreq(GpuInfo& info, const std::string& card_dir) {
+  const std::array<std::string, 4> kIntelFreqPaths = {
+      "/gt_cur_freq_mhz",
+      "/gt_act_freq_mhz",
+      "/gt/gt0/rps_cur_freq_mhz",
+      "/gt/gt0/rps_act_freq_mhz",
+  };
+  for (const std::string& suffix : kIntelFreqPaths) {
+    const double kFreq =
+        GpuMonitor::ParseGpuNumber(ReadSysfsLine(card_dir + suffix));
+    if (kFreq > 0) {
+      info.clock_mhz = kFreq;
+      return;
+    }
+  }
+}
+
+bool TryReadIntel(const std::vector<std::string>& intel_cards, GpuInfo* info) {
+  for (const std::string& card_dir : intel_cards) {
+    GpuInfo candidate;
+    candidate.driver = "i915";
+    FillHwmonSensors(candidate, card_dir + "/device");
+    FillIntelFreq(candidate, card_dir);
+    candidate.available = candidate.clock_mhz > 0 || candidate.power_w >= 0 ||
+                          candidate.temp_c >= 0;
+    if (!candidate.available) {
+      continue;
+    }
+    if (candidate.driver.empty()) {
+      candidate.driver = "i915";
+    }
+    *info = std::move(candidate);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -477,57 +556,16 @@ GpuInfo GpuMonitor::GetGpuInfoFrom(const std::string& drm_root,
     }
   }
 
-  bool has_nvidia = false;
-  std::vector<std::string> intel_cards;
-  for (const std::string& card : kCards) {
-    std::string card_dir = drm_root;
-    card_dir += '/';
-    card_dir += card;
-    const std::string kDevice = card_dir + "/device";
-    const std::string kDriver = LowerStr(ReadDeviceDriver(kDevice));
-    const std::string kVendor = LowerStr(ReadDeviceVendor(kDevice));
-    if (kVendor == "0x10de" || kDriver == "nvidia") {
-      has_nvidia = true;
-    }
-    if (kDriver == "i915" || kVendor == "0x8086") {
-      intel_cards.push_back(card_dir);
-    }
+  const CardScan kScan = ScanCards(drm_root, kCards);
+
+  GpuInfo nvidia_info;
+  if (TryReadNvidia(kScan.has_nvidia, nvidia_probe, &nvidia_info)) {
+    return nvidia_info;
   }
 
-  if (has_nvidia && nvidia_probe != nullptr) {
-    const GpuInfo kProbe = nvidia_probe();
-    if (kProbe.available || !kProbe.model.empty() || !kProbe.driver.empty()) {
-      GpuInfo info = kProbe;
-      info.driver = "nvidia";
-      info.gtt_percent = -1;
-      return info;
-    }
-  }
-
-  const std::array<std::string, 4> kIntelFreqPaths = {
-      "/gt_cur_freq_mhz",
-      "/gt_act_freq_mhz",
-      "/gt/gt0/rps_cur_freq_mhz",
-      "/gt/gt0/rps_act_freq_mhz",
-  };
-  for (const std::string& card_dir : intel_cards) {
-    GpuInfo info;
-    info.driver = "i915";
-    FillHwmonSensors(info, card_dir + "/device");
-    for (const std::string& suffix : kIntelFreqPaths) {
-      const double kFreq = ParseGpuNumber(ReadSysfsLine(card_dir + suffix));
-      if (kFreq > 0) {
-        info.clock_mhz = kFreq;
-        break;
-      }
-    }
-    info.available = info.clock_mhz > 0 || info.power_w >= 0 || info.temp_c >= 0;
-    if (info.available) {
-      if (info.driver.empty()) {
-        info.driver = "i915";
-      }
-      return info;
-    }
+  GpuInfo intel_info;
+  if (TryReadIntel(kScan.intel_cards, &intel_info)) {
+    return intel_info;
   }
 
   return GpuInfo{};

@@ -234,7 +234,6 @@ std::string CpuMonitor::FindRaplPackageEnergyPath(
     std::string name;
     std::string energy_path;
     std::string range_path;
-    bool is_package = false;
   };
   std::vector<Candidate> candidates;
   for (dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
@@ -242,13 +241,21 @@ std::string CpuMonitor::FindRaplPackageEnergyPath(
     if (kName == "." || kName == "..") {
       continue;
     }
-    // RAPL domains are typically intel-rapl:N (package) and intel-rapl:N:M (subzone).
-    if (kName.find("intel-rapl") != 0) {
+    // RAPL domains are typically intel-rapl:N (package) and intel-rapl:N:M
+    // (subzone).
+    if (!kName.starts_with("intel-rapl")) {
       continue;
     }
-    const std::string kBase = powercap_root + "/" + kName;
-    const std::string kDomainName = ReadTextFileTrimmed(kBase + "/name");
-    const std::string kEnergyPath = kBase + "/energy_uj";
+    std::string base = powercap_root;
+    base += '/';
+    base += kName;
+    const std::string kDomainName = ReadTextFileTrimmed(base + "/name");
+    // Only accept real package domains (e.g. "package-0"). Core/subzone
+    // domains must not be reported as package power.
+    if (!kDomainName.starts_with("package")) {
+      continue;
+    }
+    const std::string kEnergyPath = base + "/energy_uj";
     std::ifstream probe(kEnergyPath);
     if (!probe) {
       continue;
@@ -256,16 +263,12 @@ std::string CpuMonitor::FindRaplPackageEnergyPath(
     Candidate c;
     c.name = kDomainName;
     c.energy_path = kEnergyPath;
-    c.range_path = kBase + "/max_energy_range_uj";
-    c.is_package = (kDomainName.rfind("package", 0) == 0);
+    c.range_path = base + "/max_energy_range_uj";
     candidates.push_back(std::move(c));
   }
   closedir(dir);
 
   std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
-    if (a.is_package != b.is_package) {
-      return a.is_package > b.is_package;
-    }
     return a.energy_path < b.energy_path;
   });
   if (candidates.empty()) {
@@ -300,7 +303,7 @@ double CpuMonitor::ComputePowerWatts(std::uint64_t prev_energy_uj,
 
 double CpuMonitor::GetPackagePowerWatts(const std::string& powercap_root) {
   if (!rapl_path_resolved_ || rapl_energy_path_.empty() ||
-      rapl_energy_path_.find(powercap_root) != 0) {
+      !rapl_energy_path_.starts_with(powercap_root)) {
     rapl_energy_path_ = FindRaplPackageEnergyPath(powercap_root);
     rapl_path_resolved_ = true;
     has_energy_baseline_ = false;
@@ -309,7 +312,8 @@ double CpuMonitor::GetPackagePowerWatts(const std::string& powercap_root) {
       // max range sits next to energy_uj
       const std::string kBase =
           rapl_energy_path_.substr(0, rapl_energy_path_.find_last_of('/'));
-      ReadUint64File(kBase + "/max_energy_range_uj", &rapl_max_energy_range_uj_);
+      ReadUint64File(kBase + "/max_energy_range_uj",
+                     &rapl_max_energy_range_uj_);
     }
   }
 
@@ -330,8 +334,9 @@ double CpuMonitor::GetPackagePowerWatts(const std::string& powercap_root) {
   }
 
   const std::chrono::duration<double> kDelta = kNow - previous_energy_time_;
-  const double kWatts = ComputePowerWatts(previous_energy_uj_, energy_uj,
-                                          kDelta.count(), rapl_max_energy_range_uj_);
+  const double kWatts =
+      ComputePowerWatts(previous_energy_uj_, energy_uj, kDelta.count(),
+                        rapl_max_energy_range_uj_);
   previous_energy_uj_ = energy_uj;
   previous_energy_time_ = kNow;
   return kWatts;
