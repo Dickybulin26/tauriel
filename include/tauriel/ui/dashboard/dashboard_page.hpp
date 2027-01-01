@@ -39,6 +39,7 @@ class DashboardPage : public QWidget {
   void RefreshNetwork();
   void UpdateNetworkDisplay();
   void RefreshGpu();
+  void RefreshPower();
   void RefreshSystem();
   void ShowCpuDetail();
   void ShowNetDetail();
@@ -129,6 +130,12 @@ class DashboardPage : public QWidget {
   QLabel* gpu_gtt_name_ = nullptr;
   QLabel* gpu_temp_name_ = nullptr;
   QLabel* gpu_clock_name_ = nullptr;
+  QLabel* power_battery_value_ = nullptr;
+  QLabel* power_battery_state_ = nullptr;
+  QLabel* power_battery_metrics_ = nullptr;
+  QLabel* power_battery_energy_ = nullptr;
+  QLabel* power_dc_state_ = nullptr;
+  QLabel* power_dc_metrics_ = nullptr;
 
   QComboBox* net_select_ = nullptr;
   AreaChart* cpu_chart_ = nullptr;

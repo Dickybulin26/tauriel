@@ -22,6 +22,7 @@
 #include "tauriel/monitoring/gpu/gpu_monitor.hpp"
 #include "tauriel/monitoring/memory/memory_monitor.hpp"
 #include "tauriel/monitoring/network/network_monitor.hpp"
+#include "tauriel/monitoring/power/power_monitor.hpp"
 #include "tauriel/monitoring/storage/storage_monitor.hpp"
 #include "tauriel/ui/widgets/card.hpp"
 
@@ -224,6 +225,7 @@ void DashboardPage::SetCompact(bool compact) {
   set_vis(storage_used_, !kHideNames);
   set_vis(storage_free_, !kHideNames);
   set_vis(storage_system_, !kHideNames);
+  set_vis(power_battery_energy_, !compact);
   for (QLabel* meta : findChildren<QLabel*>(QStringLiteral("statMeta"))) {
     meta->setVisible(!compact);
   }
@@ -269,6 +271,7 @@ void DashboardPage::Refresh() {
   RefreshNetwork();
   RefreshSystem();
   RefreshGpu();
+  RefreshPower();
 
   const LoadAverage kLoad = CpuMonitor::GetLoad();
   SetLegend(load1_, kLoad.m1);
@@ -280,8 +283,9 @@ QGridLayout* DashboardPage::BuildTopRow() {
   auto* row = new QGridLayout;
   row->setHorizontalSpacing(14);
   row->setVerticalSpacing(14);
-  row->setColumnStretch(0, 2);
+  row->setColumnStretch(0, 1);
   row->setColumnStretch(1, 1);
+  row->setColumnStretch(2, 1);
 
   auto activity =
       MakeCard(tr("System Activity"), tr("CPU usage over time"), this);
@@ -318,6 +322,74 @@ QGridLayout* DashboardPage::BuildTopRow() {
   load_row->addStretch(1);
   resources.body->addLayout(load_row);
   row->addWidget(resources.widget, 0, 1);
+
+  auto power = MakeCard(tr("Power"), tr("battery & dc in"), this);
+
+  auto* battery_section = new QWidget;
+  battery_section->setObjectName(QStringLiteral("powerBatterySection"));
+  battery_section->setAttribute(Qt::WA_StyledBackground, true);
+  auto* battery_layout = new QVBoxLayout(battery_section);
+  battery_layout->setContentsMargins(8, 5, 8, 5);
+  battery_layout->setSpacing(2);
+
+  // Keep the title and state on one line so the three top-row cards stay
+  // within the dashboard's minimum-height budget at full and compact sizes.
+  auto* battery_header = new QHBoxLayout;
+  battery_header->setSpacing(6);
+  auto* battery_title = new QLabel(tr("Battery").toUpper());
+  battery_title->setObjectName(QStringLiteral("powerSectionTitle"));
+  battery_header->addWidget(battery_title);
+  battery_header->addStretch(1);
+  power_battery_state_ = new QLabel(QStringLiteral("n/a"));
+  power_battery_state_->setObjectName(QStringLiteral("powerBatteryState"));
+  power_battery_state_->setWordWrap(true);
+  battery_header->addWidget(power_battery_state_);
+  battery_layout->addLayout(battery_header);
+
+  power_battery_value_ = new QLabel(QStringLiteral("n/a"));
+  power_battery_value_->setObjectName(QStringLiteral("powerBatteryValue"));
+  battery_layout->addWidget(power_battery_value_);
+
+  auto* battery_metrics_row = new QHBoxLayout;
+  battery_metrics_row->setSpacing(8);
+  power_battery_metrics_ = new QLabel(QStringLiteral("n/a"));
+  power_battery_metrics_->setObjectName(QStringLiteral("powerBatteryMetrics"));
+  power_battery_metrics_->setWordWrap(true);
+  battery_metrics_row->addWidget(power_battery_metrics_, 1);
+  power_battery_energy_ = new QLabel(QStringLiteral("n/a"));
+  power_battery_energy_->setObjectName(QStringLiteral("powerBatteryEnergy"));
+  power_battery_energy_->setWordWrap(true);
+  battery_metrics_row->addWidget(power_battery_energy_);
+  battery_layout->addLayout(battery_metrics_row);
+
+  auto* dc_section = new QWidget;
+  dc_section->setObjectName(QStringLiteral("powerDcInSection"));
+  dc_section->setAttribute(Qt::WA_StyledBackground, true);
+  auto* dc_layout = new QVBoxLayout(dc_section);
+  dc_layout->setContentsMargins(8, 5, 8, 5);
+  dc_layout->setSpacing(2);
+
+  auto* dc_header = new QHBoxLayout;
+  dc_header->setSpacing(6);
+  auto* dc_title = new QLabel(tr("DC IN").toUpper());
+  dc_title->setObjectName(QStringLiteral("powerSectionTitle"));
+  dc_header->addWidget(dc_title);
+  dc_header->addStretch(1);
+  power_dc_state_ = new QLabel(QStringLiteral("n/a"));
+  power_dc_state_->setObjectName(QStringLiteral("powerDcState"));
+  power_dc_state_->setWordWrap(true);
+  dc_header->addWidget(power_dc_state_);
+  dc_layout->addLayout(dc_header);
+
+  power_dc_metrics_ = new QLabel(QStringLiteral("n/a"));
+  power_dc_metrics_->setObjectName(QStringLiteral("powerDcMetrics"));
+  power_dc_metrics_->setWordWrap(true);
+  dc_layout->addWidget(power_dc_metrics_);
+
+  power.body->addWidget(battery_section);
+  power.body->addWidget(dc_section);
+  power.body->addStretch(1);
+  row->addWidget(power.widget, 0, 2);
 
   return row;
 }
@@ -816,6 +888,68 @@ void DashboardPage::RefreshGpu() {
     }
   }
   gpu_heat_->SetCells(BuildHeatCells(gpu_history_, 3));
+}
+
+void DashboardPage::RefreshPower() {
+  const PowerSnapshot kPower = PowerMonitor::GetPowerInfo();
+  const auto kStatusLabel = [](PowerStatus status) -> QString {
+    switch (status) {
+      case PowerStatus::kCharging:
+        return tr("Charging");
+      case PowerStatus::kDischarging:
+        return tr("Discharging");
+      case PowerStatus::kFull:
+        return tr("Full");
+      case PowerStatus::kNotCharging:
+        return tr("Not charging");
+      default:
+        return tr("Unknown");
+    }
+  };
+
+  if (!kPower.battery_available) {
+    power_battery_value_->setText(QStringLiteral("n/a"));
+    power_battery_state_->setText(tr("No battery detected"));
+    power_battery_metrics_->setText(QStringLiteral("n/a"));
+    power_battery_energy_->setText(QStringLiteral("n/a"));
+  } else {
+    power_battery_value_->setText(
+        kPower.battery_percent < 0
+            ? QStringLiteral("n/a")
+            : QStringLiteral("%1%").arg(kPower.battery_percent, 0, 'f', 0));
+    power_battery_state_->setText(kStatusLabel(kPower.battery_status));
+    power_battery_metrics_->setText(
+        QString::fromStdString(
+            PowerMonitor::FormatWatts(kPower.battery_power_w)) +
+        QStringLiteral(" · ") +
+        QString::fromStdString(
+            PowerMonitor::FormatVolts(kPower.battery_voltage_v)) +
+        QStringLiteral(" · ") +
+        QString::fromStdString(
+            PowerMonitor::FormatAmps(kPower.battery_current_a)));
+    power_battery_energy_->setText(
+        QString::fromStdString(
+            PowerMonitor::FormatWattHours(kPower.battery_energy_now_wh)) +
+        QStringLiteral(" · ") +
+        QString::fromStdString(PowerMonitor::FormatRemainingHours(
+            kPower.battery_time_remaining_hours)));
+  }
+
+  if (kPower.dc_input.available) {
+    power_dc_state_->setText(kPower.dc_input.online ? tr("Online")
+                                                    : tr("Offline"));
+    power_dc_metrics_->setText(QString::fromStdString(PowerMonitor::FormatVolts(
+                                   kPower.dc_input.voltage_v)) +
+                               QStringLiteral(" · ") +
+                               QString::fromStdString(PowerMonitor::FormatAmps(
+                                   kPower.dc_input.current_a)) +
+                               QStringLiteral(" · ") +
+                               QString::fromStdString(PowerMonitor::FormatWatts(
+                                   kPower.dc_input.power_w)));
+  } else {
+    power_dc_state_->setText(tr("No DC input detected"));
+    power_dc_metrics_->setText(QStringLiteral("n/a"));
+  }
 }
 
 void DashboardPage::SetLegend(QLabel* label, double value) {
