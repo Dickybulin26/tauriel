@@ -1476,6 +1476,18 @@ constexpr std::array
             },
             Entry{
                 .context = "tauriel::DashboardPage",
+                .source = "STATE",
+                .tr =
+                    {
+                        "STATUS",
+                        "الحالة",
+                        "ÉTAT",
+                        "STATUS",
+                        "ESTADO",
+                    },
+            },
+            Entry{
+                .context = "tauriel::DashboardPage",
                 .source = "Shell",
                 .tr =
                     {

@@ -1,9 +1,12 @@
 #include "tauriel/monitoring/cpu/cpu_monitor.hpp"
 
+#include <dirent.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <sstream>
@@ -186,6 +189,152 @@ ThrottlingInfo CpuMonitor::GetThrottling() {
     info.count = total;
   }
   return info;
+}
+
+namespace {
+
+std::string ReadTextFileTrimmed(const std::string& path) {
+  std::ifstream in(path);
+  if (!in) {
+    return {};
+  }
+  std::string content;
+  std::getline(in, content);
+  // trim whitespace/newline
+  const auto kBegin = content.find_first_not_of(" \t\r\n");
+  if (kBegin == std::string::npos) {
+    return {};
+  }
+  const auto kEnd = content.find_last_not_of(" \t\r\n");
+  return content.substr(kBegin, kEnd - kBegin + 1);
+}
+
+bool ReadUint64File(const std::string& path, std::uint64_t* out) {
+  std::ifstream in(path);
+  if (!in) {
+    return false;
+  }
+  std::uint64_t value = 0;
+  if (!(in >> value)) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+}  // namespace
+
+std::string CpuMonitor::FindRaplPackageEnergyPath(
+    const std::string& powercap_root) {
+  DIR* dir = opendir(powercap_root.c_str());
+  if (dir == nullptr) {
+    return {};
+  }
+  struct Candidate {
+    std::string name;
+    std::string energy_path;
+    std::string range_path;
+    bool is_package = false;
+  };
+  std::vector<Candidate> candidates;
+  for (dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
+    const std::string kName = entry->d_name;
+    if (kName == "." || kName == "..") {
+      continue;
+    }
+    // RAPL domains are typically intel-rapl:N (package) and intel-rapl:N:M (subzone).
+    if (kName.find("intel-rapl") != 0) {
+      continue;
+    }
+    const std::string kBase = powercap_root + "/" + kName;
+    const std::string kDomainName = ReadTextFileTrimmed(kBase + "/name");
+    const std::string kEnergyPath = kBase + "/energy_uj";
+    std::ifstream probe(kEnergyPath);
+    if (!probe) {
+      continue;
+    }
+    Candidate c;
+    c.name = kDomainName;
+    c.energy_path = kEnergyPath;
+    c.range_path = kBase + "/max_energy_range_uj";
+    c.is_package = (kDomainName.rfind("package", 0) == 0);
+    candidates.push_back(std::move(c));
+  }
+  closedir(dir);
+
+  std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
+    if (a.is_package != b.is_package) {
+      return a.is_package > b.is_package;
+    }
+    return a.energy_path < b.energy_path;
+  });
+  if (candidates.empty()) {
+    return {};
+  }
+  return candidates.front().energy_path;
+}
+
+double CpuMonitor::ComputePowerWatts(std::uint64_t prev_energy_uj,
+                                     std::uint64_t cur_energy_uj,
+                                     double delta_seconds,
+                                     std::uint64_t max_energy_range_uj) {
+  if (delta_seconds <= 0.0) {
+    return -1.0;
+  }
+  std::uint64_t delta_uj = 0;
+  if (cur_energy_uj >= prev_energy_uj) {
+    delta_uj = cur_energy_uj - prev_energy_uj;
+  } else if (max_energy_range_uj > prev_energy_uj) {
+    // Counter wrapped.
+    delta_uj = (max_energy_range_uj - prev_energy_uj) + cur_energy_uj;
+  } else {
+    return -1.0;
+  }
+  const double kWatts =
+      static_cast<double>(delta_uj) / delta_seconds / 1000000.0;
+  if (kWatts < 0.0) {
+    return -1.0;
+  }
+  return kWatts;
+}
+
+double CpuMonitor::GetPackagePowerWatts(const std::string& powercap_root) {
+  if (!rapl_path_resolved_ || rapl_energy_path_.empty() ||
+      rapl_energy_path_.find(powercap_root) != 0) {
+    rapl_energy_path_ = FindRaplPackageEnergyPath(powercap_root);
+    rapl_path_resolved_ = true;
+    has_energy_baseline_ = false;
+    rapl_max_energy_range_uj_ = 0;
+    if (!rapl_energy_path_.empty()) {
+      // max range sits next to energy_uj
+      const std::string kBase =
+          rapl_energy_path_.substr(0, rapl_energy_path_.find_last_of('/'));
+      ReadUint64File(kBase + "/max_energy_range_uj", &rapl_max_energy_range_uj_);
+    }
+  }
+
+  if (rapl_energy_path_.empty()) {
+    return -1.0;
+  }
+
+  std::uint64_t energy_uj = 0;
+  if (!ReadUint64File(rapl_energy_path_, &energy_uj)) {
+    return -1.0;
+  }
+  const auto kNow = std::chrono::steady_clock::now();
+  if (!has_energy_baseline_) {
+    previous_energy_uj_ = energy_uj;
+    previous_energy_time_ = kNow;
+    has_energy_baseline_ = true;
+    return -1.0;
+  }
+
+  const std::chrono::duration<double> kDelta = kNow - previous_energy_time_;
+  const double kWatts = ComputePowerWatts(previous_energy_uj_, energy_uj,
+                                          kDelta.count(), rapl_max_energy_range_uj_);
+  previous_energy_uj_ = energy_uj;
+  previous_energy_time_ = kNow;
+  return kWatts;
 }
 
 }  // namespace tauriel

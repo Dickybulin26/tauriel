@@ -700,16 +700,12 @@ int main(int argc, char** argv) {
         power_battery_metrics, power_battery_energy,
         power_dc_state,        power_dc_metrics,
     };
-    const auto kCheckHostLikePowerLabels = [&](bool compact) {
+    const auto kCheckHostLikePowerLabels = [&]() {
       const QRect kCardRect(power_card->mapTo(dashboard_page, QPoint(0, 0)),
                             power_card->size());
       for (QLabel* label : kHostLikePowerLabels) {
-        const bool kShouldShow = !compact || label != power_battery_energy;
-        if (label->isVisible() != kShouldShow) {
+        if (!label->isVisible()) {
           return false;
-        }
-        if (!kShouldShow) {
-          continue;
         }
         if (!LabelFits(label)) {
           return false;
@@ -722,14 +718,14 @@ int main(int argc, char** argv) {
       }
       return true;
     };
-    CHECK(kCheckHostLikePowerLabels(/*compact=*/false));
+    CHECK(kCheckHostLikePowerLabels());
     dash->resize(900, 720);
     QApplication::processEvents();
     QApplication::processEvents();
     dashboard_page->layout()->activate();
     QApplication::processEvents();
-    CHECK(kCheckHostLikePowerLabels(/*compact=*/true));
-    CHECK(!power_battery_energy->isVisible());
+    CHECK(kCheckHostLikePowerLabels());
+    CHECK(power_battery_energy->isVisible());
     dash->resize(1180, 864);
     QApplication::processEvents();
     QApplication::processEvents();
@@ -761,11 +757,12 @@ int main(int argc, char** argv) {
   dash->resize(900, 720);
   QApplication::processEvents();
   QApplication::processEvents();
+  dashboard_page->layout()->activate();
+  QApplication::processEvents();
   for (QLabel* sub : kDashSubs) {
-    CHECK(!sub->isVisible());
+    CHECK(sub->isVisible());
   }
-  // Power card compact mode drops only the energy row; section titles and
-  // value/state/metrics labels stay visible without clipping.
+  // Compact mode is dense but complete: Power labels remain visible.
   CHECK(power_battery_section->isVisible());
   CHECK(power_dc_section->isVisible());
   CHECK(battery_title->isVisible());
@@ -775,7 +772,7 @@ int main(int argc, char** argv) {
   CHECK(power_battery_metrics->isVisible());
   CHECK(power_dc_state->isVisible());
   CHECK(power_dc_metrics->isVisible());
-  CHECK(!power_battery_energy->isVisible());
+  CHECK(power_battery_energy->isVisible());
   // The CPU card's Detail button must survive compact mode.
   auto* cpu_open =
       dash->findChild<QPushButton*>(QStringLiteral("cpuDetailOpen"));
@@ -1021,15 +1018,15 @@ int main(int argc, char** argv) {
                            gpu_card->size());
   CHECK(kDashRect.contains(kGpuCardRect));
 
-  const std::array<const char*, 5> kGpuLegendNames = {"UTIL", "VRAM", "GTT",
-                                                      "TEMP", "CLOCK"};
+  const std::array<const char*, 6> kGpuLegendNames = {
+      "UTIL", "VRAM", "GTT", "TEMP", "CLOCK", "POWER"};
   const auto kGpuNames =
       gpu_card->findChildren<QLabel*>(QStringLiteral("legend"));
   const auto kGpuValues =
       gpu_card->findChildren<QLabel*>(QStringLiteral("legendValue"));
   CHECK(kGpuNames.size() == static_cast<qsizetype>(kGpuLegendNames.size()));
   CHECK(kGpuValues.size() == static_cast<qsizetype>(kGpuLegendNames.size()));
-  const std::array<QString, 5> kExpectedGpuValues = {
+  const std::array<QString, 6> kExpectedGpuValues = {
       kGpu.util_percent < 0
           ? QStringLiteral("n/a")
           : QStringLiteral("%1%").arg(kGpu.util_percent, 0, 'f', 0),
@@ -1044,6 +1041,9 @@ int main(int argc, char** argv) {
       kGpu.clock_mhz < 0
           ? QStringLiteral("n/a")
           : QStringLiteral("%1 MHz").arg(kGpu.clock_mhz, 0, 'f', 0),
+      kGpu.power_w >= 0.0
+          ? QString::fromStdString(tauriel::PowerMonitor::FormatWatts(kGpu.power_w))
+          : QStringLiteral("n/a"),
   };
   for (std::size_t i = 0; i < kGpuLegendNames.size(); ++i) {
     const auto kIndex = static_cast<qsizetype>(i);
